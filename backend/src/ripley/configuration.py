@@ -1,12 +1,20 @@
 """Environment-based model-provider selection."""
 
 from collections.abc import Mapping
+from pathlib import Path
+
+from dotenv import load_dotenv
 
 from ripley.providers import ModelProvider, OllamaProvider, OpenAIProvider
 
 
 class InvalidProviderConfiguration(ValueError):
     """Raised when selected model-provider settings are incomplete or invalid."""
+
+
+def load_local_environment(dotenv_path: Path) -> None:
+    """Load one explicit local environment file without overriding process values."""
+    load_dotenv(dotenv_path=dotenv_path, override=False)
 
 
 def create_provider_from_environment(environment: Mapping[str, str]) -> ModelProvider | None:
