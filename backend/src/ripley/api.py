@@ -3,7 +3,7 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from ripley.providers import ModelProvider
+from ripley.providers import ModelProvider, ProviderUnavailableError
 
 
 class ConversationRequest(BaseModel):
@@ -33,7 +33,12 @@ def create_app(provider: ModelProvider | None = None) -> FastAPI:
         if provider is None:
             raise HTTPException(status_code=503, detail="No model provider is configured.")
 
-        return ConversationResponse(reply=await provider.reply(request.message))
+        try:
+            reply = await provider.reply(request.message)
+        except ProviderUnavailableError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+
+        return ConversationResponse(reply=reply)
 
     return api
 
