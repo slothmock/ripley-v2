@@ -64,6 +64,6 @@ Browser dashboard / companion UI
 
 ## Current status
 
-The backend is initialised as a Python 3.11 project managed with `uv`. It currently exposes the minimal `ripley` package and has a passing package smoke test. GitHub Actions runs locked dependency installation, Ruff formatting and lint checks, and the backend test suite on pushes to `main` and pull requests.
+The backend is initialised as a Python 3.11 project managed with `uv`. It is packaged for execution and exposes a FastAPI `GET /health` endpoint. The current suite covers package versioning, package installation, and the health endpoint. GitHub Actions runs locked dependency installation, Ruff formatting and lint checks, and the backend test suite on pushes to `main` and pull requests.
 
-The agent framework, model-provider integration, and deployable service have not been added yet. Deployment automation will be designed once there is a concrete deployment target.
+The conversational-agent domain, model-provider integration, browser UI, and deployment automation have not been added yet. Deployment automation will be designed once there is a concrete deployment target.
