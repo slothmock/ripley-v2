@@ -25,7 +25,7 @@ async def test_ollama_provider_sends_non_streamed_chat_request_and_returns_conte
         transport=httpx.MockTransport(handler),
     )
 
-    reply = await provider.reply("Hello, Ripley.")
+    reply = await provider.reply([("user", "Hello, Ripley.")])
 
     assert reply == "Hello from Ollama."
     assert len(requests) == 1
@@ -47,4 +47,4 @@ async def test_ollama_provider_wraps_an_unsuccessful_response() -> None:
     )
 
     with pytest.raises(ProviderUnavailableError, match="Ollama"):
-        await provider.reply("Hello, Ripley.")
+        await provider.reply([("user", "Hello, Ripley.")])

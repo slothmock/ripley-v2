@@ -36,7 +36,7 @@ async def test_openai_provider_sends_responses_request_and_returns_output_text()
         transport=httpx.MockTransport(handler),
     )
 
-    reply = await provider.reply("Hello, Ripley.")
+    reply = await provider.reply([("user", "Hello, Ripley.")])
 
     assert reply == "Hello from OpenAI."
     assert len(requests) == 1
@@ -45,5 +45,5 @@ async def test_openai_provider_sends_responses_request_and_returns_output_text()
     assert requests[0].headers["authorization"] == "Bearer test-api-key"
     assert json.loads(requests[0].content) == {
         "model": "gpt-test",
-        "input": "Hello, Ripley.",
+        "input": [{"role": "user", "content": "Hello, Ripley."}],
     }

@@ -38,10 +38,10 @@ async def test_openai_provider_sends_ripley_personality_as_instructions() -> Non
         transport=httpx.MockTransport(handler),
     )
 
-    await provider.reply("Hello, Ripley.")
+    await provider.reply([("user", "Hello, Ripley.")])
 
     assert json.loads(requests[0].content) == {
         "model": "gpt-test",
         "instructions": RIPLEY_SYSTEM_PROMPT,
-        "input": "Hello, Ripley.",
+        "input": [{"role": "user", "content": "Hello, Ripley."}],
     }

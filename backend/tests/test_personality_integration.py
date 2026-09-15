@@ -27,7 +27,7 @@ async def test_ollama_provider_sends_ripley_personality_as_a_system_message() ->
         transport=httpx.MockTransport(handler),
     )
 
-    await provider.reply("Hello, Ripley.")
+    await provider.reply([("user", "Hello, Ripley.")])
 
     assert json.loads(requests[0].content)["messages"] == [
         {"role": "system", "content": RIPLEY_SYSTEM_PROMPT},
