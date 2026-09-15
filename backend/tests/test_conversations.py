@@ -103,6 +103,26 @@ async def test_cancelled_new_conversation_releases_its_capacity_reservation() ->
 
 
 @pytest.mark.anyio
+async def test_cancelled_activation_releases_its_capacity_reservation() -> None:
+    provider = CancellableProvider()
+    service = ConversationService(provider=provider, max_conversations=1)
+    pending_reply = asyncio.create_task(service.reply(message="Cancelled during activation."))
+    await provider.first_request_started.wait()
+
+    async with service._allocation_lock:
+        provider.release_first_request.set()
+        await asyncio.sleep(0)
+        pending_reply.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await pending_reply
+
+    recovered_reply = await service.reply(message="Replacement conversation.")
+
+    assert recovered_reply.reply == "Recovered."
+
+
+@pytest.mark.anyio
 async def test_conversation_service_expires_idle_conversations() -> None:
     clock = ManualClock()
     service = ConversationService(provider=RecordingProvider(), clock=clock, max_idle_seconds=60)

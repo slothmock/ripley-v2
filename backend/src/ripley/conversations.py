@@ -76,13 +76,13 @@ class ConversationService:
                     -self._max_history_messages :
                 ]
                 self._last_accessed[active_conversation_id] = self._clock()
+            if is_new_conversation:
+                await self._activate_conversation(active_conversation_id)
         except BaseException:
             if is_new_conversation:
                 await self._discard_reservation(active_conversation_id)
             raise
 
-        if is_new_conversation:
-            await self._activate_conversation(active_conversation_id)
         return ConversationReply(conversation_id=active_conversation_id, reply=reply)
 
     async def _reserve_conversation(self) -> tuple[str, asyncio.Lock]:
