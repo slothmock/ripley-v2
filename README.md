@@ -61,3 +61,9 @@ Browser dashboard / companion UI
 - `shared/contracts/` — versioned API and device-message schemas shared between components.
 - `docs/architecture/` — architecture decisions and future integration documentation.
 - `scripts/` — local development and maintenance helpers.
+
+## Current status
+
+The backend is initialised as a Python 3.11 project managed with `uv`. It currently exposes the minimal `ripley` package and has a passing package smoke test. GitHub Actions runs locked dependency installation, Ruff formatting and lint checks, and the backend test suite on pushes to `main` and pull requests.
+
+The agent framework, model-provider integration, and deployable service have not been added yet. Deployment automation will be designed once there is a concrete deployment target.
