@@ -5,6 +5,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from ripley.personality import RIPLEY_SYSTEM_PROMPT
 from ripley.providers import ModelProvider, OllamaProvider, OpenAIProvider
 
 
@@ -27,6 +28,7 @@ def create_provider_from_environment(environment: Mapping[str, str]) -> ModelPro
         return OllamaProvider(
             model=_required(environment, "OLLAMA_MODEL"),
             base_url=environment.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+            system_prompt=RIPLEY_SYSTEM_PROMPT,
         )
 
     if selected_provider == "openai":
@@ -34,6 +36,7 @@ def create_provider_from_environment(environment: Mapping[str, str]) -> ModelPro
             api_key=_required(environment, "OPENAI_API_KEY"),
             model=_required(environment, "OPENAI_MODEL"),
             base_url=environment.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            system_prompt=RIPLEY_SYSTEM_PROMPT,
         )
 
     raise InvalidProviderConfiguration(f"Unsupported model provider: {selected_provider}")

@@ -25,11 +25,13 @@ class OpenAIProvider:
         api_key: str,
         model: str,
         base_url: str = "https://api.openai.com/v1",
+        system_prompt: str = "",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
         self._base_url = base_url.rstrip("/")
+        self._system_prompt = system_prompt
         self._transport = transport
 
     async def reply(self, message: str) -> str:
@@ -43,13 +45,19 @@ class OpenAIProvider:
                 response = await client.post(
                     "/responses",
                     headers={"Authorization": f"Bearer {self._api_key}"},
-                    json={"model": self._model, "input": message},
+                    json=self._request_body(message),
                 )
                 response.raise_for_status()
         except httpx.HTTPError as error:
             raise ProviderUnavailableError("OpenAI is unavailable.") from error
 
         return response.json()["output"][0]["content"][0]["text"]
+
+    def _request_body(self, message: str) -> dict[str, str]:
+        request_body = {"model": self._model, "input": message}
+        if self._system_prompt:
+            request_body["instructions"] = self._system_prompt
+        return request_body
 
 
 class OllamaProvider:
@@ -60,10 +68,12 @@ class OllamaProvider:
         *,
         model: str,
         base_url: str,
+        system_prompt: str = "",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._model = model
         self._base_url = base_url.rstrip("/")
+        self._system_prompt = system_prompt
         self._transport = transport
 
     async def reply(self, message: str) -> str:
@@ -78,7 +88,7 @@ class OllamaProvider:
                     "/api/chat",
                     json={
                         "model": self._model,
-                        "messages": [{"role": "user", "content": message}],
+                        "messages": self._messages_for(message),
                         "stream": False,
                     },
                 )
@@ -87,3 +97,10 @@ class OllamaProvider:
             raise ProviderUnavailableError("Ollama is unavailable.") from error
 
         return response.json()["message"]["content"]
+
+    def _messages_for(self, message: str) -> list[dict[str, str]]:
+        messages: list[dict[str, str]] = []
+        if self._system_prompt:
+            messages.append({"role": "system", "content": self._system_prompt})
+        messages.append({"role": "user", "content": message})
+        return messages
