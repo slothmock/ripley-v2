@@ -64,6 +64,6 @@ Browser dashboard / companion UI
 
 ## Current status
 
-The backend is initialised as a Python 3.11 project managed with `uv`. It is packaged for execution and exposes a FastAPI `GET /health` endpoint. The current suite covers package versioning, package installation, and the health endpoint. GitHub Actions runs locked dependency installation, Ruff formatting and lint checks, and the backend test suite on pushes to `main` and pull requests.
+The backend is initialised as a Python 3.11 project managed with `uv`. It is packaged for execution and exposes a FastAPI health endpoint plus a provider-agnostic conversation endpoint. The conversation endpoint returns an explicit `503` when no model provider is configured. The current suite covers package versioning, package installation, health, provider delegation, and missing-provider behaviour. GitHub Actions runs locked dependency installation, Ruff formatting and lint checks, and the backend test suite on pushes to `main` and pull requests.
 
-The conversational-agent domain, model-provider integration, browser UI, and deployment automation have not been added yet. Deployment automation will be designed once there is a concrete deployment target.
+A real model-provider integration, persistent conversation state, memory, browser UI, and deployment automation have not been added yet. Deployment automation will be designed once there is a concrete deployment target.
