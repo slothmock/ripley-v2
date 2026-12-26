@@ -4,11 +4,12 @@ import argparse
 import asyncio
 import json
 import os
+import threading
 import time
 from contextlib import suppress
 
 from websockets.asyncio.client import connect
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import InvalidURI, WebSocketException
 
 
 STATUSES = {
@@ -78,6 +79,8 @@ async def receive_turn(socket, screen):
     try:
         while True:
             event = json.loads(await socket.recv())
+            if not isinstance(event, dict):
+                raise ValueError("Expected a JSON object from the gateway")
             kind = event.get("type")
             if kind == "state":
                 state = event.get("state")
@@ -113,52 +116,158 @@ async def receive_turn(socket, screen):
             print()
 
 
-async def run(url, key, screen):
-    screen.set_status("Connecting")
-    async with connect(
-        url,
-        additional_headers={"Authorization": f"Bearer {key}"},
-        proxy=None,
-        max_size=1_048_576,
-        open_timeout=10,
-    ) as socket:
-        initial = json.loads(await asyncio.wait_for(socket.recv(), timeout=10))
-        if initial.get("type") != "state" or initial.get("state") != "idle":
-            raise RuntimeError("Unexpected handshake from Ripley gateway")
-        screen.set_status("Ready")
-        print("Ripley connected. Use /reset or /exit.")
+async def read_prompt():
+    """One cancellable console read; a blocked stdin must not keep the process alive."""
+    loop = asyncio.get_running_loop()
+    result = loop.create_future()
 
-        async def monitor_connection():
-            await socket.wait_closed()
-            screen.set_status("Offline")
-            print("\n[Connection closed. Press Enter to exit.]", flush=True)
+    def deliver(value, error):
+        if not result.done():
+            if error is not None:
+                result.set_exception(error)
+            else:
+                result.set_result(value)
 
-        monitor = asyncio.create_task(monitor_connection())
+    def worker():
         try:
-            while True:
-                try:
-                    prompt = (await asyncio.to_thread(input, "\nYou: ")).strip()
-                except EOFError:
-                    break
-                if monitor.done():
-                    raise RuntimeError("Gateway connection closed")
-                if not prompt:
-                    continue
-                if prompt.lower() == "/exit":
-                    break
-                if prompt.lower() == "/reset":
-                    await socket.send(json.dumps({"type": "reset"}))
-                else:
-                    if len(prompt) > 2000:
-                        print("[Error] Message must be 2000 characters or fewer.")
-                        screen.set_status("Error")
-                        continue
-                    await socket.send(json.dumps({"type": "chat", "text": prompt}))
-                await receive_turn(socket, screen)
-        finally:
-            monitor.cancel()
-            with suppress(asyncio.CancelledError):
-                await monitor
+            value, error = input("\nYou: "), None
+        except Exception as exc:
+            value, error = None, exc
+        try:
+            loop.call_soon_threadsafe(deliver, value, error)
+        except RuntimeError:
+            # The application already exited while stdin was blocked.
+            pass
+
+    threading.Thread(target=worker, daemon=True).start()
+    return await result
+
+
+class GatewayConnection:
+    """Own transport lifetime independently of console input and animation."""
+
+    def __init__(self, url, key, screen, *, retry_initial=1, retry_max=30):
+        self.url = url
+        self.key = key
+        self.screen = screen
+        self.socket = None
+        self.retry_initial = retry_initial
+        self.retry_max = retry_max
+
+    def offline(self, socket):
+        # An old connection must never overwrite a newly connected session.
+        if self.socket is socket:
+            self.socket = None
+            self.screen.set_status("Offline")
+
+    async def maintain(self):
+        delay = self.retry_initial
+        connected_once = False
+        self.screen.set_status("Connecting")
+        while True:
+            socket = None
+            try:
+                async with connect(
+                    self.url,
+                    additional_headers={"Authorization": f"Bearer {self.key}"},
+                    proxy=None,
+                    max_size=1_048_576,
+                    open_timeout=10,
+                    ping_interval=10,
+                    ping_timeout=10,
+                    close_timeout=2,
+                ) as socket:
+                    initial = json.loads(await asyncio.wait_for(socket.recv(), timeout=10))
+                    if (not isinstance(initial, dict) or initial.get("type") != "state"
+                            or initial.get("state") != "idle"):
+                        raise ValueError("Unexpected handshake from Ripley gateway")
+                    self.socket = socket
+                    self.screen.set_status("Ready")
+                    if connected_once:
+                        print("\n[Ripley reconnected. Starting a new conversation.]", flush=True)
+                    else:
+                        print("\nRipley connected. Use /reset or /exit.", flush=True)
+                    connected_once = True
+                    delay = self.retry_initial
+                    await socket.wait_closed()
+                    self.offline(socket)
+                    print("\n[Mainframe connection lost.]", flush=True)
+            except InvalidURI:
+                # A malformed URL cannot be fixed by retrying.
+                raise
+            except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
+                print(f"\n[Mainframe unavailable: {exc}]", flush=True)
+            finally:
+                if socket is not None:
+                    self.offline(socket)
+
+            self.screen.set_status("Offline")
+            print(f"[Reconnecting in {delay:g}s. /exit to quit.]", flush=True)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, self.retry_max)
+
+
+class SessionScreen:
+    """Ignore late events from a socket that has already been replaced."""
+
+    def __init__(self, connection, socket):
+        self.connection = connection
+        self.socket = socket
+
+    def set_status(self, status):
+        if self.connection.socket is self.socket:
+            self.connection.screen.set_status(status)
+
+
+async def console_loop(connection, prompt_reader=read_prompt):
+    while True:
+        try:
+            prompt = (await prompt_reader()).strip()
+        except EOFError:
+            return
+        if not prompt:
+            continue
+        if prompt.lower() == "/exit":
+            return
+        socket = connection.socket
+        if socket is None:
+            print("[Offline: message not sent. Try again after reconnection.]", flush=True)
+            continue
+        if prompt.lower() == "/reset":
+            message = {"type": "reset"}
+        else:
+            if len(prompt) > 2000:
+                print("[Error] Message must be 2000 characters or fewer.")
+                connection.screen.set_status("Error")
+                continue
+            message = {"type": "chat", "text": prompt}
+        try:
+            await socket.send(json.dumps(message))
+            await receive_turn(socket, SessionScreen(connection, socket))
+        except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
+            # Never replay a turn automatically: the server may have received it.
+            print(f"[Turn interrupted: {exc}. Not resent.]", flush=True)
+            connection.offline(socket)
+            await socket.close()
+
+
+async def run(url, key, screen, *, prompt_reader=read_prompt,
+              retry_initial=1, retry_max=30):
+    connection = GatewayConnection(
+        url, key, screen, retry_initial=retry_initial, retry_max=retry_max
+    )
+    network = asyncio.create_task(connection.maintain())
+    console = asyncio.create_task(console_loop(connection, prompt_reader))
+    try:
+        done, _ = await asyncio.wait(
+            (network, console), return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in done:
+            task.result()
+    finally:
+        network.cancel()
+        console.cancel()
+        await asyncio.gather(network, console, return_exceptions=True)
 
 
 async def run_with_display(url, key, fps):
@@ -174,9 +283,6 @@ async def run_with_display(url, key, fps):
             # Leave the failure expression visible before releasing GPIO.
             await asyncio.sleep(0.45)
             raise
-        else:
-            screen.set_status("Ready")
-            await asyncio.sleep(1)
         finally:
             animation.cancel()
             with suppress(asyncio.CancelledError):

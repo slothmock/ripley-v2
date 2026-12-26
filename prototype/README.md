@@ -91,7 +91,7 @@ Once networking works, launch the normal client to animate the face while all ch
 
 Type a message, /reset to clear history, or /exit to disconnect.
 This interactive version is not suitable for cron: it needs terminal stdin.
-Automatic startup, reconnection, microphone input and speakers are later work.
+Automatic startup, microphone input and speakers are later work.
 
 ## Ripley's face
 
@@ -108,9 +108,29 @@ Expressions are functional status cues, not AI-selected emotions. The
 animation runs as a separate asynchronous task, including when waiting for
 terminal input. The reply expression is briefly held after completion
 so short replies remain visible. An inference failure stays visible until
-the next turn or reset. If the server disconnects at the input prompt,
-the face shows the error and the console asks you to press Enter to exit.
-Reconnection remains manual.
+the next turn or reset. If the mainframe is unavailable, the client
+continues animating an error expression and reconnects automatically,
+including while the console is waiting for input. Once the gateway
+returns, the face returns to neutral.
+
+### Automatic reconnection
+
+- The client can start while the mainframe is offline.
+- Failed attempts retry after 1, 2, 4, 8, 16 and then at most 30 seconds.
+  A successful handshake resets the retry delay.
+- WebSocket ping/pong checks run every 10 seconds with a 10 second timeout,
+  so an abrupt network loss may take around 20 seconds to be detected
+  (plus any close/connection timeout).
+- Messages typed offline are rejected, not queued. An interrupted turn is
+  not replayed automatically.
+- Each new WebSocket has a fresh conversation: reconnection does not
+  restore the old in-memory history.
+- /exit still works when offline, and Ctrl+C stops the client.
+
+To test on the physical Pi, leave the client running and stop the gateway
+on the mainframe. Watch for the error expression and retry notices, then
+restart the gateway with the same LAN address, port and device key.
+The Pi should reconnect and return to neutral without user input.
 
 For a standalone hardware demo (stop the normal client first):
 
@@ -175,5 +195,6 @@ From this directory on the mainframe, install the test dependencies and run:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Tests exercise conversation state, mocked gateway protocol and hardware-free face animation. Live Ollama,
+Tests exercise conversation state, mocked gateway protocol, hardware-free face animation,
+and live local WebSocket disconnect/reconnect and interrupted-turn behaviour. Live Ollama,
 network and TFT tests must be performed on the actual hardware.

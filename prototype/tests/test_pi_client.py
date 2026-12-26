@@ -3,7 +3,7 @@ import io
 import json
 import unittest
 from contextlib import redirect_stdout
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from websockets.asyncio.server import serve
 
@@ -25,6 +25,13 @@ class RecordingScreen:
 
     def set_status(self, state):
         self.states.append(state)
+
+
+async def wait_until(predicate, timeout=3):
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(0.01)
+    await asyncio.wait_for(poll(), timeout)
 
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):
@@ -82,15 +89,102 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 await socket.send(json.dumps({"type": "state", "state": "idle"}))
 
         screen = RecordingScreen()
+        prompts = asyncio.Queue()
         async with serve(handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
-            with patch("builtins.input", side_effect=["Hi", "/reset", "/exit"]):
-                with redirect_stdout(io.StringIO()):
-                    await asyncio.wait_for(run(f"ws://127.0.0.1:{port}", "test-key", screen), 5)
+            with redirect_stdout(io.StringIO()):
+                task = asyncio.create_task(run(
+                    f"ws://127.0.0.1:{port}", "test-key", screen,
+                    prompt_reader=prompts.get,
+                ))
+                try:
+                    await wait_until(lambda: "Ready" in screen.states)
+                    for prompt in ("Hi", "/reset", "/exit"):
+                        prompts.put_nowait(prompt)
+                    await asyncio.wait_for(task, 5)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
         self.assertEqual(auth, ["Bearer test-key"])
         self.assertEqual(messages, [{"type": "chat", "text": "Hi"}, {"type": "reset"}])
-        self.assertEqual(screen.states, ["Connecting", "Ready", "Thinking",
-                                        "Replying", "Ready", "Ready"])
+        self.assertEqual(screen.states[:6], ["Connecting", "Ready", "Thinking",
+                                            "Replying", "Ready", "Ready"])
+
+    async def test_reconnect_idle_and_interrupt_without_replay(self):
+        messages = []
+        prompts = asyncio.Queue()
+        screen = RecordingScreen()
+
+        async def handler(socket):
+            await socket.send(json.dumps({"type": "state", "state": "idle"}))
+            async for raw in socket:
+                message = json.loads(raw)
+                messages.append(message["text"])
+                await socket.send(json.dumps({"type": "state", "state": "thinking"}))
+                if message["text"] == "interrupt me":
+                    await socket.send(json.dumps({"type": "text.delta", "text": "Partial"}))
+                    await socket.close()
+                    return
+                await socket.send(json.dumps({"type": "text.delta", "text": "Done"}))
+                await socket.send(json.dumps({"type": "text.done"}))
+                await socket.send(json.dumps({"type": "state", "state": "idle"}))
+
+        server = await serve(handler, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        task = None
+        with redirect_stdout(io.StringIO()) as output:
+            try:
+                task = asyncio.create_task(run(
+                    f"ws://127.0.0.1:{port}", "test-key", screen,
+                    prompt_reader=prompts.get, retry_initial=0.02, retry_max=0.08,
+                ))
+                await wait_until(lambda: screen.states.count("Ready") == 1)
+                # Power off the gateway while stdin is still waiting for input.
+                server.close()
+                await server.wait_closed()
+                await wait_until(lambda: screen.states[-1] == "Offline")
+                prompts.put_nowait("offline message")
+                await wait_until(lambda: "message not sent" in output.getvalue())
+                await wait_until(lambda: "Mainframe unavailable" in output.getvalue())
+                # Restart the server on its original address.
+                server = await serve(handler, "127.0.0.1", port)
+                await wait_until(lambda: screen.states.count("Ready") == 2)
+                prompts.put_nowait("interrupt me")
+                await wait_until(lambda: "Not resent" in output.getvalue())
+                await wait_until(lambda: screen.states.count("Ready") == 3)
+                prompts.put_nowait("after reconnect")
+                await wait_until(lambda: screen.states.count("Ready") == 4)
+                prompts.put_nowait("/exit")
+                await asyncio.wait_for(task, 3)
+            finally:
+                if task:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                server.close()
+                await server.wait_closed()
+        self.assertEqual(messages, ["interrupt me", "after reconnect"])
+        self.assertIn("Starting a new conversation", output.getvalue())
+
+    async def test_exit_during_initial_outage(self):
+        # Bind then close to get a currently unused local port.
+        server = await serve(lambda socket: socket.wait_closed(), "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        server.close()
+        await server.wait_closed()
+        screen = RecordingScreen()
+        prompts = asyncio.Queue()
+        with redirect_stdout(io.StringIO()):
+            task = asyncio.create_task(run(
+                f"ws://127.0.0.1:{port}", "test-key", screen,
+                prompt_reader=prompts.get, retry_initial=10,
+            ))
+            try:
+                await wait_until(lambda: "Offline" in screen.states)
+                prompts.put_nowait("/exit")
+                await asyncio.wait_for(task, 1)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def test_animation_runs_without_gateway_events(self):
         display = Mock()
