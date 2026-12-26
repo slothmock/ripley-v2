@@ -7,8 +7,8 @@ does not replace the existing Ripley v2 backend or its API.
 
 The Windows mainframe runs the Ollama model, personality, conversation state
 and FastAPI WebSocket gateway. The Pi Zero 2 W sends typed input (currently
-over an SSH terminal), receives streamed text, and renders status and the
-most recent lines on a 128×160 SPI TFT. No inference runs on the Pi.
+over an SSH terminal), receives streamed text in the console. The standalone expression engine
+animates Ripley's face on the 128×160 SPI TFT. No inference runs on the Pi.
 
 ## Windows mainframe
 
@@ -72,7 +72,7 @@ adjust if the actual controller differs.
 | RESET | 25 | 22 |
 
 Retain the working power, ground and backlight wiring. If CS was moved to
-BCM16 instead of physical pin 16, change board.D23 to board.D16 in pi_client.py.
+BCM16 instead of physical pin 16, change board.D23 to board.D16 in tft.py and the legacy pi_client.py.
 
 Configure the endpoint and key (substitute the mainframe LAN address):
 
@@ -84,7 +84,7 @@ export RIPLEY_DEVICE_KEY
 .venv/bin/python pi_client.py --no-display
 ```
 
-Once terminal-only chat works, exit and run the screen client:
+The legacy text screen is still available for diagnostics (stop the face process first):
 
 ```bash
 .venv/bin/python pi_client.py
@@ -93,6 +93,38 @@ Once terminal-only chat works, exit and run the screen client:
 Type a message, /reset to clear history, or /exit to disconnect.
 This interactive version is not suitable for cron: it needs terminal stdin.
 Automatic startup, reconnection, microphone input and speakers are later work.
+
+## Ripley's face
+
+Use two SSH sessions during development: one for console chat
+(`pi_client.py --no-display`) and one for the face. The standalone animation
+does not need an API key, network connection, or mainframe.
+
+```bash
+.venv/bin/python face.py --demo
+```
+
+The demo cycles every four seconds through neutral, happy, thinking,
+curious, annoyed and sleepy. Blinking and gaze shifts run locally, with
+smooth expression transitions. Press Ctrl+C to stop and release GPIO.
+Run a particular expression indefinitely with:
+
+```bash
+.venv/bin/python face.py --expression curious
+```
+
+The default target is 15 FPS; use `--fps 10` if the Pi struggles.
+To render a PNG contact sheet without claiming GPIO:
+
+```bash
+.venv/bin/python face.py --preview faces.png
+```
+
+The contact sheet order is neutral, happy, thinking, curious, annoyed,
+sleepy (left to right, top to bottom). The face process owns the TFT:
+do not run it alongside the legacy text display or an existing display
+cron job. AI-controlled expression selection and voice animation will
+be integrated later.
 
 ## Protocol
 
@@ -104,11 +136,12 @@ conversation. GET /health checks the gateway process, not Ollama readiness.
 
 ## Tests
 
-From this directory on the mainframe after installing the requirements:
+From this directory on the mainframe, install the test dependencies and run:
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-test.txt
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Mocked tests exercise conversation state and gateway protocol. Live Ollama,
+Tests exercise conversation state, mocked gateway protocol and hardware-free face animation. Live Ollama,
 network and TFT tests must be performed on the actual hardware.
