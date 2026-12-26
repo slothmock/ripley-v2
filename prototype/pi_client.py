@@ -89,6 +89,8 @@ async def receive_turn(socket, screen):
                     screen.set_status("Thinking")
                 elif state == "idle":
                     screen.set_status("Error" if failed else "Ready")
+                    if event.get("history_reset") is True:
+                        print("[Saved conversation cleared.]", flush=True)
                     return
             elif kind == "text.delta":
                 chunk = event.get("text", "")
@@ -184,7 +186,10 @@ class GatewayConnection:
                     self.socket = socket
                     self.screen.set_status("Ready")
                     if connected_once:
-                        print("\n[Ripley reconnected. Starting a new conversation.]", flush=True)
+                        if initial.get("history") == "persistent":
+                            print("\n[Ripley reconnected. Persistent history enabled.]", flush=True)
+                        else:
+                            print("\n[Ripley reconnected. Starting a new conversation.]", flush=True)
                     else:
                         print("\nRipley connected. Use /reset or /exit.", flush=True)
                     connected_once = True

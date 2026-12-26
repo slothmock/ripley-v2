@@ -22,8 +22,9 @@ ollama create ripley-local -f Modelfile
 
 The Modelfile assumes the Qwen3.5 4B Q4_K_M base tag is available locally or
 can be pulled. If your working Ollama base tag differs, change the FROM line
-to match `ollama list`. The context limit is 8192 tokens; persistent memory and
-automatic history trimming are not implemented yet.
+to match `ollama list`. The standalone terminal conversation is an ephemeral
+model test; the gateway owns the persistent companion history. The context
+limit is 8192 tokens, with a 768-token output cap and bounded recent history.
 
 Exit the terminal conversation, then generate a device key and start the API:
 
@@ -89,7 +90,7 @@ Once networking works, launch the normal client to animate the face while all ch
 .venv/bin/python pi_client.py
 ```
 
-Type a message, /reset to clear history, or /exit to disconnect.
+Type a message, /reset to delete the saved conversation, or /exit to disconnect.
 This interactive version is not suitable for cron: it needs terminal stdin.
 Automatic startup, microphone input and speakers are later work.
 
@@ -123,8 +124,8 @@ returns, the face returns to neutral.
   (plus any close/connection timeout).
 - Messages typed offline are rejected, not queued. An interrupted turn is
   not replayed automatically.
-- Each new WebSocket has a fresh conversation: reconnection does not
-  restore the old in-memory history.
+- Reconnection uses the same saved mainframe conversation, even after
+  restarting the gateway. Older gateway versions still use temporary history.
 - /exit still works when offline, and Ctrl+C stops the client.
 
 To test on the physical Pi, leave the client running and stop the gateway
@@ -178,13 +179,55 @@ right, top to bottom). Only one process can own the TFT at a time: do not
 run the demo, calibration utility or an old display cron job alongside
 the normal client. AI-controlled emotion and voice animation are later work.
 
+## Persistent conversation
+
+The gateway creates `data/history.sqlite3` on the mainframe at startup.
+The path is relative to the prototype itself, not the working directory.
+Set `RIPLEY_HISTORY_DB` to a different path if required. SQLite is included
+with Python; no additional database server or Python package is needed.
+
+This prototype is deliberately single-companion: all clients authenticated
+with the configured key share one transcript. The gateway serializes
+turns and resets, and should run with one Uvicorn worker. Do not run
+multiple gateway processes on the same database. Changing the device key
+does not erase the transcript.
+
+- Each completed user/assistant pair is inserted in one SQLite transaction,
+  before the gateway sends `text.done`. Failed, empty, truncated or
+  interrupted generation is not saved. A completed pair can still be
+  saved if the transport drops just before the client receives the
+  completion event; delivery is not guaranteed by a database commit.
+- The stored transcript is kept until explicitly reset. Every inference
+  loads only a contiguous recent suffix of at most 24 completed pairs.
+  A conservative UTF-8 byte budget (6400 units including message/template
+  overhead) bounds prompt size; it is an estimate, not an exact tokenizer.
+  The model request reserves an 8192-token context and caps generation at
+  768 tokens. Oversized current prompts are rejected rather than truncated.
+- Older turns remain on disk but are not searched automatically. No model
+  summaries or inferred user facts are stored as memory. The system prompt
+  distinguishes user statements, prior assistant replies, and uncertainty.
+  These safeguards reduce false recollection but do not guarantee factual
+  model output.
+- `/reset` deletes the saved transcript (for every authorized client)
+  and the gateway acknowledges success only after the transaction commits.
+  It is not a secure erasure of the disk or backups.
+- The SQLite file is local plaintext data, excluded from Git by default;
+  keep it and any backups private. If you use a custom path, keep it
+  outside the repository. There is no automatic retention expiry.
+
+Test persistence by sending a unique detail from the Pi, restarting the
+gateway with the same database path and asking about the detail again.
+To confirm the reset behaviour, use a disposable test conversation before
+issuing /reset; it permanently clears the active transcript.
+
 ## Protocol
 
 Authenticated WebSocket at /ws. Authorization: Bearer device key.
 Clients send JSON objects such as {"type":"chat","text":"Hello"} or
 {"type":"reset"}. The gateway streams state (idle/thinking), text.delta,
-text.done, and error events. Each connection has an independent in-memory
-conversation. GET /health checks the gateway process, not Ollama readiness.
+text.done, and error events. The initial idle state advertises
+`"history":"persistent"`. Reset success includes `"history_reset":true`.
+GET /health checks the gateway process, not Ollama readiness.
 
 ## Tests
 

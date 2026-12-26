@@ -116,7 +116,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         screen = RecordingScreen()
 
         async def handler(socket):
-            await socket.send(json.dumps({"type": "state", "state": "idle"}))
+            await socket.send(json.dumps({"type": "state", "state": "idle", "history": "persistent"}))
             async for raw in socket:
                 message = json.loads(raw)
                 messages.append(message["text"])
@@ -163,7 +163,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 server.close()
                 await server.wait_closed()
         self.assertEqual(messages, ["interrupt me", "after reconnect"])
-        self.assertIn("Starting a new conversation", output.getvalue())
+        self.assertIn("Persistent history enabled", output.getvalue())
+        self.assertNotIn("Starting a new conversation", output.getvalue())
 
     async def test_exit_during_initial_outage(self):
         # Bind then close to get a currently unused local port.

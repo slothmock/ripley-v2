@@ -14,9 +14,11 @@ class Brain:
         self,
         model: str = "ripley-local",
         base_url: str = "http://127.0.0.1:11434",
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.model = model
         self.base_url = base_url
+        self.transport = transport
 
     async def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
         payload = {
@@ -25,9 +27,10 @@ class Brain:
             "stream": True,
             "think": False,
             "keep_alive": "5m",
+            "options": {"num_ctx": 8192, "num_predict": 768},
         }
         timeout = httpx.Timeout(120.0, connect=5.0)
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=timeout) as client:
+        async with httpx.AsyncClient(base_url=self.base_url, timeout=timeout, transport=self.transport) as client:
             async with client.stream("POST", "/api/chat", json=payload) as response:
                 if response.is_error:
                     body = await response.aread()
@@ -45,6 +48,8 @@ class Brain:
                     if content:
                         yield content
                     if data.get("done"):
+                        if data.get("done_reason") == "length":
+                            raise RuntimeError("Response exceeded the output limit; turn not saved")
                         return
                 raise RuntimeError("Incomplete response from Ollama")
 
