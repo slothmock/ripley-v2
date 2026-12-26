@@ -133,7 +133,28 @@ class Conversation:
                 self.history.append(prompt.strip(), result.answer)
             return result
 
-    async def reply(self, prompt: str, *, on_proposal=None) -> AsyncIterator[str]:
+    async def execute_scheduled(self, registry, automation):
+        """Claim and execute one approved occurrence under the model lock."""
+        async with self._lock:
+            run = automation.claim()
+            if not run:
+                return False
+            try:
+                result = await asyncio.wait_for(registry.invoke(
+                    run["tool"], run["args"], origin="scheduled", prompt="", run_id=run["id"]
+                ), timeout=180)
+                automation.finish(run["id"], "succeeded",
+                                  {"answer": result.answer, "events": list(result.events)})
+            except asyncio.CancelledError:
+                automation.finish(run["id"], "interrupted", {"answer": "Task interrupted; not retried.", "events": []})
+                raise
+            except Exception:
+                # Do not leak secrets/provider errors into the device notification;
+                # never retry an ambiguous external operation automatically.
+                automation.finish(run["id"], "failed", {"answer": "Task failed; not retried.", "events": []})
+            return True
+
+    async def reply(self, prompt: str, *, on_proposal=None, on_task_proposal=None) -> AsyncIterator[str]:
         """Stream a response, persist its completed pair before acknowledging done."""
         prompt = prompt.strip()
         if not prompt:
@@ -165,6 +186,11 @@ class Conversation:
             key = parser.key()
             if key is not None and on_proposal is not None:
                 proposal = on_proposal(key, prompt)
+                if inspect.isawaitable(proposal):
+                    await proposal
+            task = parser.task()
+            if task is not None and on_task_proposal is not None:
+                proposal = on_task_proposal(task)
                 if inspect.isawaitable(proposal):
                     await proposal
 

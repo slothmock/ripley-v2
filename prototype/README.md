@@ -541,8 +541,8 @@ for the full list. The original tools require no new dependencies or ports.
 
 ## Scheduled tasks and reminders
 
-The first scheduler supports **notification-only** tasks. It does not
-run arbitrary commands, research, or other tools at scheduled times.
+Ordinary reminders are **notification-only** tasks. Approved autonomous
+tool tasks use a separate permission system described below.
 Clear requests are routed without Ollama, and only authenticated user
 requests can create schedules. The notification text is treated as
 literal data, never as instructions to the model.
@@ -590,7 +590,9 @@ entries to free space.
 
 The Pi service polls the inbox about every two seconds **between turns**,
 using the existing authenticated WebSocket. It caches unread items
-in RAM and shows a small amber notification dot on the idle face.
+in RAM and shows a small amber notification dot on the idle face. Ripley smoothly
+looks up and right towards the dot while idle, still blinking, and resumes
+normal gaze after the inbox is cleared or a conversation begins.
 The testing console checks the local cache independently and prints new
 notifications, including while waiting for input; notifications arriving
 during a streamed response print after that turn. A closed console does
@@ -610,6 +612,78 @@ Update both the mainframe and Pi to this version, restart the gateway,
 and restart the existing Pi service with
 `systemctl --user restart ripley-device.service`. No new dependencies,
 ports or systemd configuration are required.
+
+## Permission-controlled autonomous tasks
+
+Ripley can request permission for a future action through a natural-language
+task proposal or the same bounded proposal marker used by the chat model.
+For example:
+
+```text
+Schedule research every day at 09:00 on Raspberry Pi Zero 2 W news
+Research Raspberry Pi Zero 2 W news every day at 09:00
+/task in 10 seconds | clock | time
+/task every day at 09:00 | research | Raspberry Pi Zero 2 W news
+```
+
+The model can also suggest a task when talking normally. It has no permission
+to approve its own proposal, even if its text claims otherwise. The gateway
+validates a fixed schema and creates only a pending proposal. Every proposal
+shows its exact tool, arguments, requested schedule, maximum runs and expiry.
+Research sends the displayed literal query to Tavily on each approved run;
+do not approve private or sensitive queries. The local model sees only the
+research query and source excerpts in research analysis, never the stored
+chat transcript or personal memory.
+
+| Command | Purpose |
+| --- | --- |
+| `/task schedule \| tool \| argument` | Create a pending permission proposal |
+| `/tasks` | Inspect pending/active permissions and recent terminal states |
+| `/approve-task ID` | Approve the exact stored scope |
+| `/reject-task ID` | Discard a pending proposal |
+| `/revoke-task ID` | Stop future execution |
+| `/task-runs` | List the latest ten execution attempts |
+| `/task-run ID` | Inspect one run's exact arguments and recorded result |
+
+Initial scheduled tools are deliberately restricted to research (a public query)
+and clock (time or date). No file operations, commands, dynamic URLs, arbitrary
+Python, purchases, self-modification, memory/knowledge writes or recursive task
+scheduling are available to the autonomous executor. Approval is not a blanket
+tool grant: it authorizes only one immutable tool/argument/schedule combination.
+Changes require a new proposal and a new approval. A pending proposal expires
+after 15 minutes. A grant lasts at most 30 days or ten attempts, whichever comes
+first (one attempt for a one-off task); recurring intervals are at least one
+hour. A relative schedule starts from approval, not proposal creation.
+There may be up to 20 pending/active task permissions.
+
+The mainframe's separate worker scans for due tasks and serializes execution
+with normal model inference. It atomically claims and consumes an occurrence
+before beginning work, then the registry checks and consumes a single-use
+execution ticket against the still-active, unexpired grant and exact arguments.
+Revocation blocks future and not-yet-authorized attempts; a provider request
+already started cannot be undone. The worker does not automatically retry
+failed or interrupted attempts. If offline for several occurrences, at most
+one overdue run is attempted within the grant's validity; missed occurrences
+are not replayed. Expired grants do not run. Each attempt, including failure
+or interruption, is recorded durably and produces an unread notification
+with a short result preview and an audit run ID. The full result is available
+via /task-run ID even after acknowledging the notification. Revocation,
+expiry, proposals, grants and audit records persist across restarts.
+Ordinary /reset clears conversational history, not task permissions.
+One gateway worker/process must own the database, as before.
+
+A scheduled research result is not verified knowledge. Any evidence-backed
+candidate still requires /approve-knowledge ID. Research draft IDs continue
+to expire after 15 minutes and are lost on restart; the durable audit report
+is not a replacement for a live draft. If expired, repeat the research manually
+before approving knowledge. The scheduler may delay chat while it is using
+the model, and may delay delivery while the Pi or mainframe is offline.
+A stopped mainframe cannot execute tasks until it restarts. This is a
+bounded scheduler, not an unrestricted autonomous agent.
+
+The update creates two new SQLite tables automatically and requires no new
+dependencies, ports or systemd changes. Update both the mainframe and Pi, then
+restart the gateway and device service.
 
 ## Protocol
 
@@ -633,7 +707,9 @@ returns a conversational answer, sources and an optional pending draft, and `res
 Reminder protocol operations are reminder.create (schedule, message),
 reminder.list, reminder.cancel (id), reminder.inbox and reminder.ack (id).
 List/inbox return events with items followed by idle; create/cancel/ack
-use text.delta/text.done/idle. There are no unsolicited WebSocket frames.
+use text.delta/text.done/idle. Task protocol operations are task.propose, task.approve, task.reject, task.revoke,
+task.list and task.runs. Task events use the existing sequential turn transport.
+There are no unsolicited WebSocket frames.
 The Pi inbox polling is enabled only if the initial gateway handshake
 advertises reminders. GET /health checks the gateway process, not Ollama readiness.
 

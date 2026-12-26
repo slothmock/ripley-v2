@@ -31,6 +31,13 @@ _REMINDER = re.compile(
     r"every (?:day|monday|tuesday|wednesday|thursday|friday|saturday|sunday) at \d{2}:\d{2})"
     r" to (?P<message>.+)", re.I
 )
+_TASK_SCHEDULE = (r"(?:in|every) [1-9][0-9]{0,5} (?:seconds?|minutes?|hours?|days?)|"
+                  r"(?:today|tomorrow) at \d{2}:\d{2}|at \d{4}-\d{2}-\d{2} \d{2}:\d{2}|"
+                  r"every (?:day|monday|tuesday|wednesday|thursday|friday|saturday|sunday) at \d{2}:\d{2}")
+_TASK = re.compile(_PREFIX + r"schedule research (?P<schedule>" + _TASK_SCHEDULE +
+                   r") (?:on|about|for) (?P<query>.+)", re.I)
+_REPEAT_RESEARCH = re.compile(_PREFIX + r"research (?P<query>.+?) (?P<schedule>" +
+                              _TASK_SCHEDULE + r")[?.!]?", re.I)
 _REMEMBER = re.compile(_PREFIX + r"remember (?:that\s+|this:\s*)(?P<note>.+)", re.I)
 
 
@@ -60,9 +67,17 @@ def route_intent(prompt: str) -> Intent | None:
     if match:
         # Preserve the original user utterance exactly; no model-written value.
         return Intent("memory.propose", {})
+    match = _TASK.fullmatch(text) or _REPEAT_RESEARCH.fullmatch(text)
+    if match:
+        return Intent("task.propose", {"tool": "research", "argument": match["query"],
+                                      "schedule": match["schedule"]})
     match = _RESEARCH.fullmatch(text)
     if match:
         query = match["query"].strip()
+        # A requested schedule that doesn't match our exact grammar should
+        # be handled in chat, not accidentally executed as a live lookup.
+        if re.search(r"\b(?:every (?:[0-9]+|day|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|each (?:day|week)|(?:daily|weekly|tomorrow|routinely|regularly)[?.!]*$)", query, re.I):
+            return None
         # A request to research private conversation or credentials must be
         # clarified locally rather than forwarded to an outside provider.
         if re.search(r"\b(?:my|our|your)\s+(?:password|api key|device key|secret|private|memories|chat|conversation|address|phone number|account|personal|bank)\b", query, re.I):

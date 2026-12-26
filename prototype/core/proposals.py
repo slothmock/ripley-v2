@@ -8,7 +8,9 @@ import time
 from core.memory import normalize_key, validate_value
 
 MARKER = "[[MEMORY_PROPOSAL]]"
-MAX_PROPOSAL_JSON = 512
+TASK_MARKER = "[[TASK_PROPOSAL]]"
+MARKERS = (MARKER, TASK_MARKER)
+MAX_PROPOSAL_JSON = 1024
 
 
 class ProposalStream:
@@ -18,6 +20,7 @@ class ProposalStream:
         self.tail = ""
         self.payload = ""
         self.found = False
+        self.marker = None
         self.invalid = False
 
     def feed(self, chunk):
@@ -26,21 +29,23 @@ class ProposalStream:
             return ""
         text = self.tail + chunk
         self.tail = ""
-        index = text.find(MARKER)
-        if index >= 0:
+        matches = [(text.find(marker), marker) for marker in MARKERS if marker in text]
+        if matches:
+            index, marker = min(matches)
             self.found = True
-            self._capture(text[index + len(MARKER):])
+            self.marker = marker
+            self._capture(text[index + len(marker):])
             return text[:index]
-        # Retain marker prefixes across arbitrary network chunk boundaries.
-        for length in range(min(len(text), len(MARKER) - 1), 0, -1):
-            if MARKER.startswith(text[-length:]):
+        # Retain a prefix of either marker across arbitrary chunk boundaries.
+        for length in range(min(len(text), max(map(len, MARKERS)) - 1), 0, -1):
+            if any(marker.startswith(text[-length:]) for marker in MARKERS):
                 self.tail = text[-length:]
                 return text[:-length]
         return text
 
     def _capture(self, text):
         if not self.invalid:
-            if len(self.payload) + len(text) > MAX_PROPOSAL_JSON:
+            if len(self.payload) + len(text) > (512 if self.marker == MARKER else MAX_PROPOSAL_JSON):
                 self.invalid = True
                 self.payload = ""
             else:
@@ -50,13 +55,26 @@ class ProposalStream:
         return "" if self.found else self.tail
 
     def key(self):
-        if not self.found or self.invalid:
+        if self.marker != MARKER or self.invalid:
             return None
         try:
             data = json.loads(self.payload)
             if not isinstance(data, dict) or set(data) != {"key"}:
                 return None
             return normalize_key(data["key"])
+        except (ValueError, TypeError):
+            return None
+
+
+    def task(self):
+        if self.marker != TASK_MARKER or self.invalid:
+            return None
+        try:
+            data = json.loads(self.payload)
+            if (not isinstance(data, dict) or set(data) != {"tool", "argument", "schedule"}
+                    or any(not isinstance(value, str) for value in data.values())):
+                return None
+            return data
         except (ValueError, TypeError):
             return None
 

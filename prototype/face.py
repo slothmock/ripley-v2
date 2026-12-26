@@ -70,6 +70,7 @@ class Face:
         self._gaze_at = now + self.rng.uniform(1.5, 4.0)
         self._gaze_start = now
         self._gaze_from = self._gaze_to = (0.0, 0.0)
+        self._gaze_target = None
         self._effect = None
         self._effect_at = now
 
@@ -99,6 +100,7 @@ class Face:
         if effect not in ("reset", "exit"):
             raise ValueError(f"Unknown face effect: {effect}")
         now = self.clock()
+        self.set_gaze_target(None)
         self._effect = effect
         self._effect_at = now
         self._gaze_from = self._gaze(now)
@@ -125,10 +127,21 @@ class Face:
             return 0.0
         return smooth((elapsed - 0.12) / 0.12)
 
+    def set_gaze_target(self, target):
+        """Smoothly focus on a local cue; resume natural idle gaze on release."""
+        if target == self._gaze_target:
+            return
+        now = self.clock()
+        self._gaze_from = self._gaze(now)
+        self._gaze_target = target
+        self._gaze_to = target if target is not None else (0.0, 0.0)
+        self._gaze_start = now
+        self._gaze_at = now + self.rng.uniform(1.8, 4.5)
+
     def _gaze(self, now):
         amount = smooth((now - self._gaze_start) / 0.28)
         current = mix(self._gaze_from, self._gaze_to, amount)
-        if now >= self._gaze_at:
+        if self._gaze_target is None and now >= self._gaze_at:
             self._gaze_from = current
             self._gaze_to = self.rng.choice(((0, 0), (-6, 0), (6, 0), (0, -4), (0, 3)))
             self._gaze_start = now

@@ -21,6 +21,7 @@ from core.research import TavilySearch, ResearchError, PendingResearch, draft_pa
 from core.intent import route_intent
 from core.tools import build_registry, ToolError
 from core.reminders import ReminderStore
+from core.automation import AutomationStore
 
 
 logger = logging.getLogger(__name__)
@@ -49,11 +50,13 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
             knowledge_reader=api.state.knowledge.list,
         )
         api.state.reminders = ReminderStore(history_path, **({"clock": lambda: clock().timestamp()} if clock else {}))
+        api.state.automation = AutomationStore(history_path, **({"clock": lambda: clock().timestamp()} if clock else {}))
+        api.state.automation.recover()
         api.state.tools = build_registry(
             brain=api.state.conversation.brain, memory=api.state.memory,
             knowledge=api.state.knowledge, proposals=api.state.proposals,
             research=api.state.research, search_provider=api.state.search_provider,
-            reminders=api.state.reminders,
+            reminders=api.state.reminders, automation=api.state.automation,
             **({"now": clock} if clock is not None else {}),
         )
         async def schedule():
@@ -64,12 +67,29 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                     logger.exception("Reminder scheduler failed; will retry")
                 await asyncio.sleep(1)
 
+        async def automate():
+            recover = False
+            while True:
+                try:
+                    if recover:
+                        api.state.automation.recover()
+                        recover = False
+                    await api.state.conversation.execute_scheduled(api.state.tools, api.state.automation)
+                except (sqlite3.Error, ValueError):
+                    # A claim may have survived an unsuccessful result commit;
+                    # preserve the at-most-once policy even after DB recovery.
+                    recover = True
+                    logger.exception("Scheduled task storage failed; will check again")
+                await asyncio.sleep(1)
+
         scheduler = asyncio.create_task(schedule())
+        worker = asyncio.create_task(automate())
         try:
             yield
         finally:
             scheduler.cancel()
-            await asyncio.gather(scheduler, return_exceptions=True)
+            worker.cancel()
+            await asyncio.gather(scheduler, worker, return_exceptions=True)
 
     api = FastAPI(title="Ripley Gateway", lifespan=lifespan)
 
@@ -177,6 +197,41 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                         await websocket.send_json({
                             "type": "error", "message": "Memory or knowledge operation failed.",
                         })
+                    continue
+
+                if kind in ("task.propose", "task.approve", "task.reject", "task.revoke",
+                            "task.list", "task.runs"):
+                    try:
+                        store = api.state.automation
+                        if kind == "task.propose":
+                            result = await api.state.tools.invoke(
+                                kind, {key: message.get(key) for key in ("tool", "argument", "schedule")},
+                                origin="explicit_command", prompt="Explicit task proposal",
+                            )
+                            for event in result.events:
+                                await websocket.send_json(event)
+                        elif kind == "task.approve":
+                            # Only the authenticated command enters this branch.
+                            # All scope fields come from the stored proposal, not this message.
+                            item = store.approve(message.get("id"))
+                            await websocket.send_json({"type": "task.approved", "item": item})
+                        elif kind in ("task.reject", "task.revoke"):
+                            store.change(message.get("id"), reject=kind == "task.reject")
+                            await websocket.send_json({"type": "text.delta", "text":
+                                "Task proposal rejected." if kind == "task.reject" else
+                                "Permission revoked. Future runs are blocked; an already-started action cannot be undone."})
+                            await websocket.send_json({"type": "text.done"})
+                        elif kind == "task.list":
+                            await websocket.send_json({"type": "task.list", "items": store.tasks()})
+                        else:
+                            await websocket.send_json({"type": "task.runs", "items": store.runs(message.get("id")),
+                                                       "detail": message.get("id") is not None})
+                        await websocket.send_json({"type": "state", "state": "idle"})
+                    except ValueError as exc:
+                        await websocket.send_json({"type": "error", "message": str(exc)})
+                    except sqlite3.Error:
+                        logger.exception("Task permission operation failed")
+                        await websocket.send_json({"type": "error", "message": "Task storage unavailable."})
                     continue
 
                 if kind in ("reminder.create", "reminder.list", "reminder.cancel", "reminder.inbox", "reminder.ack"):
@@ -293,7 +348,16 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                                 return
                             suggestions.extend(result.events)
 
-                        async with aclosing(conversation.reply(prompt, on_proposal=propose)) as stream:
+                        async def propose_task(arguments):
+                            try:
+                                result = await api.state.tools.invoke(
+                                    "task.propose", arguments, origin="model_proposal", prompt="",
+                                )
+                            except ValueError:
+                                return
+                            suggestions.extend(result.events)
+
+                        async with aclosing(conversation.reply(prompt, on_proposal=propose, on_task_proposal=propose_task)) as stream:
                             async for chunk in stream:
                                 await websocket.send_json({
                                     "type": "text.delta", "text": chunk,

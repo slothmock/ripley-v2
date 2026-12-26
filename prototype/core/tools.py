@@ -33,12 +33,13 @@ class ToolSpec:
 class ToolRegistry:
     """No arbitrary functions, protocol commands, or dynamic tool names."""
 
-    def __init__(self, specs: list[ToolSpec]):
+    def __init__(self, specs: list[ToolSpec], *, scheduled_authorizer=None):
+        self._scheduled_authorizer = scheduled_authorizer
         self._specs = {spec.name: spec for spec in specs}
         if len(self._specs) != len(specs):
             raise ValueError("Duplicate tool name")
 
-    async def invoke(self, name, arguments, *, origin, prompt):
+    async def invoke(self, name, arguments, *, origin, prompt, run_id=None):
         spec = self._specs.get(name) if isinstance(name, str) else None
         if spec is None:
             raise ToolError("Unknown tool.")
@@ -47,13 +48,17 @@ class ToolRegistry:
         if (not isinstance(arguments, dict) or set(arguments) != spec.required
                 or any(not isinstance(value, str) for value in arguments.values())):
             raise ToolError("Invalid tool arguments.")
+        if origin == "scheduled":
+            if (self._scheduled_authorizer is None or
+                    not self._scheduled_authorizer(run_id, name, arguments) or prompt):
+                raise ToolError("No valid permission for this scheduled invocation.")
         # The original user prompt comes from the authenticated gateway,
         # never from model-controlled arguments.
         return await spec.handler(arguments, prompt)
 
 
 def build_registry(*, brain, memory, knowledge, proposals, research, search_provider,
-                   now=lambda: datetime.now().astimezone(), reminders=None):
+                   now=lambda: datetime.now().astimezone(), reminders=None, automation=None):
     async def clock(args, prompt):
         current = now()
         if args["kind"] == "time":
@@ -140,14 +145,20 @@ def build_registry(*, brain, memory, knowledge, proposals, research, search_prov
             answer += "\nUse /reminders for the full list."
         return ToolResult(answer)
 
+    async def propose_task(args, prompt):
+        item = automation.propose(args["tool"], args["argument"], args["schedule"],
+                                  origin="model" if not prompt else "user")
+        return ToolResult("A task proposal is ready for approval. It has not been scheduled.",
+                          ({"type": "task.proposal", "item": item},))
+
     user = frozenset({"user_intent"})
     specs = [
-        ToolSpec("clock", frozenset({"kind"}), user, clock),
+        ToolSpec("clock", frozenset({"kind"}), frozenset({"user_intent", "scheduled"}), clock),
         ToolSpec("memory.list", frozenset(), user, list_memory),
         ToolSpec("knowledge.list", frozenset(), user, list_knowledge),
         ToolSpec("memory.propose", frozenset(), user, propose),
         ToolSpec("memory.suggest", frozenset({"key"}), frozenset({"model_proposal"}), propose),
-        ToolSpec("research", frozenset({"query"}), frozenset({"user_intent", "explicit_command"}), search),
+        ToolSpec("research", frozenset({"query"}), frozenset({"user_intent", "explicit_command", "scheduled"}), search),
     ]
     if reminders is not None:
         specs.extend([
@@ -156,4 +167,7 @@ def build_registry(*, brain, memory, knowledge, proposals, research, search_prov
             ToolSpec("reminder.list", frozenset(), user, list_reminders),
             ToolSpec("reminder.help", frozenset(), user, help_reminders),
         ])
-    return ToolRegistry(specs)
+    if automation is not None:
+        specs.append(ToolSpec("task.propose", frozenset({"tool", "argument", "schedule"}),
+                              frozenset({"user_intent", "explicit_command", "model_proposal"}), propose_task))
+    return ToolRegistry(specs, scheduled_authorizer=automation.authorized if automation else None)

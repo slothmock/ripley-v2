@@ -66,6 +66,9 @@ class FaceScreen:
         if self._neutral_at is not None and now >= self._neutral_at:
             self._neutral_at = None
             self.face.set_expression("neutral")
+        attention = bool(self._notification_count and self._status in ("Ready", "Reset")
+                         and now >= self._reset_until and self._neutral_at is None)
+        self.face.set_gaze_target((10.0, -16.0) if attention else None)
         frame = self.face.render(now)
         if self._notification_count and self._status in ("Ready", "Reset") and now >= self._reset_until:
             from PIL import ImageDraw
@@ -77,6 +80,7 @@ class FaceScreen:
 
         self._neutral_at = None
         self._notification_count = 0
+        self.face.set_gaze_target(None)
         self.face.play_effect("exit")
         await asyncio.sleep(EXIT_DURATION)
         # Send the final black frame even if the animation loop missed it.
@@ -111,6 +115,21 @@ def parse_command(prompt):
     command, _, argument = prompt.partition(" ")
     command = command.lower()
     argument = argument.strip()
+    if command == "/task":
+        parts = [part.strip() for part in argument.split("|", 2)]
+        if len(parts) != 3 or not all(parts):
+            raise ValueError("Usage: /task schedule | tool | argument")
+        return {"type": "task.propose", "schedule": parts[0], "tool": parts[1], "argument": parts[2]}
+    if command in ("/approve-task", "/reject-task", "/revoke-task", "/task-run"):
+        if not argument:
+            raise ValueError(f"Usage: {command} ID")
+        kind = {"/approve-task": "task.approve", "/reject-task": "task.reject",
+                "/revoke-task": "task.revoke", "/task-run": "task.runs"}[command]
+        return {"type": kind, "id": argument}
+    if command in ("/tasks", "/task-runs"):
+        if argument:
+            raise ValueError(f"Usage: {command}")
+        return {"type": "task.list" if command == "/tasks" else "task.runs"}
     if command == "/remind":
         spec, sep, message = argument.partition("|")
         if not sep or not spec.strip() or not message.strip():
@@ -287,6 +306,50 @@ def print_reminders(event):
         print_reminder_item(item, notification=notification)
 
 
+def print_task(item):
+    args = ", ".join(f"{key}={value}" for key, value in item["args"].items())
+    print(f"  {item['id']} | {item['status']} | {item['tool']} ({args}) | {item['schedule']}")
+    if item["status"] == "pending":
+        print(f"    Up to {item['remaining']} run(s) within 30 days of approval; proposal expires {item['proposal_expires']}.")
+        if item["tool"] == "research":
+            print("    The exact query above will be sent to the external Tavily search provider on each run.")
+        print(f"    /approve-task {item['id']} or /reject-task {item['id']}")
+    elif item["status"] == "active":
+        print(f"    Next: {item['due']} | Remaining: {item['remaining']} | Expires: {item['expires']}")
+        print(f"    /revoke-task {item['id']}")
+
+
+def print_task_event(event):
+    kind = event["type"]
+    if kind in ("task.proposal", "task.approved"):
+        print("\n[Task proposal — not approved]" if kind == "task.proposal" else "\n[Task permission approved]")
+        print_task(event["item"])
+    elif kind == "task.list":
+        print("[No task permissions.]" if not event["items"] else "Task permissions:")
+        for item in event["items"]:
+            print_task(item)
+    elif kind == "task.runs":
+        if not event["items"]:
+            print("[No matching task runs.]")
+        for item in event["items"]:
+            print(f"  {item['id']} | {item['status']} | {item['tool']} | {item['started']}")
+            if event.get("detail"):
+                print(f"    Task: {item['task_id']} | Due: {item['due']} | Finished: {item['finished']}")
+                for key, value in item["args"].items():
+                    print(f"    {key}: {value}")
+            if event.get("detail") and item["result"]:
+                result = item["result"]
+                reports = [e for e in result["events"] if e["type"] == "research.result"]
+                if reports:
+                    for report in reports:
+                        print_research_result(report)
+                    print("[Research approval IDs may expire or be lost on gateway restart; rerun manually if needed.]")
+                else:
+                    print(result["answer"])
+            elif not event.get("detail"):
+                print(f"    /task-run {item['id']}")
+
+
 async def receive_turn(socket, screen, *, emit=None, local_output=True):
     """Receive a sequential turn; optionally relay events without logging content."""
     failed = False
@@ -328,6 +391,8 @@ async def receive_turn(socket, screen, *, emit=None, local_output=True):
                 screen.set_status("Replying")
                 if local_output:
                     print_research_result(event)
+            elif kind in ("task.proposal", "task.approved", "task.list", "task.runs") and local_output:
+                print_task_event(event)
             elif kind in ("reminder.list", "reminder.inbox") and local_output:
                 print_reminders(event)
             elif kind == "device.status" and local_output:
@@ -483,6 +548,13 @@ def print_help():
                   "/researches           List pending research drafts\n"
                   "/approve-knowledge ID Approve a research draft\n"
                   "/reject-knowledge ID  Reject a research draft\n"
+                  "/task schedule | tool | argument   Propose a scheduled tool\n"
+                  "/tasks                List task permissions\n"
+                  "/approve-task ID      Grant exact, bounded permission\n"
+                  "/reject-task ID       Reject a proposal\n"
+                  "/revoke-task ID       Stop future task runs\n"
+                  "/task-runs            Recent execution audit\n"
+                  "/task-run ID          Inspect one execution result\n"
                   "/remind schedule | message   Create a reminder\n"
                   "/reminders            List active reminders\n"
                   "/cancel-reminder ID   Cancel a future reminder\n"
