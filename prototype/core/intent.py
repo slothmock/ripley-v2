@@ -21,6 +21,14 @@ _READ = {
     "memory.list": r"(?:what do you remember (?:about me|about us)|(?:show|list|tell) me (?:your|my|the|all(?: your)?|approved) (?:approved )?memories|list (?:approved )?memories)",
     "knowledge.list": r"(?:(?:show|list) (?:me )?(?:your |the |all )?(?:reviewed |verified )?knowledge(?: base)?|what(?:'s| is) in (?:your|the) knowledge base)",
 }
+_RUNTIME = {
+    "status": r"(?:how long have you been (?:online|running|connected)|how long has ripley been online|what(?:'s| is) your (?:runtime )?status|(?:show|tell) me your (?:runtime )?status|are you (?:online|connected)|runtime status)",
+    "capabilities": r"(?:what are you capable of|what can you do|what tools (?:do you have|can you use)|(?:show|list) (?:me )?your capabilities)",
+    "tasks": r"(?:what tasks are you working on|what are you (?:working on|doing right now)|what tasks (?:are running|do you have)|(?:show|list) (?:me )?(?:your |the )?running tasks)",
+    "notifications": r"(?:have you got any (?:outstanding |unread )?notifications|do you have any (?:outstanding |unread )?notifications|how many (?:unread |outstanding )?notifications (?:do you have|are there))",
+    "permissions": r"(?:what permissions (?:have i given you|do you have)|(?:show|list) (?:me )?(?:your |the )?(?:active |approved )?permissions)",
+    "metrics": r"(?:how(?:'s| is) the mainframe performing|how(?:'s| is) the (?:mainframe|gpu|cpu|ram) (?:doing|performing)|how (?:is|are) your (?:gpu|cpu|ram|system resources)|(?:show|list) (?:me )?(?:the |your )?(?:mainframe|system|gpu|cpu|ram) (?:metrics|usage|stats|temperature)|mainframe metrics)",
+}
 _RESEARCH = re.compile(
     _PREFIX + r"(?:research\s+|look up\s+|find out\s+(?=(?:when|where|what|who|why|how|whether|if)\b)|search (?:the web|online|the internet) for\s+|"
     r"(?:check|verify) (?:online|on the web)\s+)(?P<query>.+)", re.I
@@ -53,6 +61,9 @@ def route_intent(prompt: str) -> Intent | None:
     for kind, pattern in _CLOCK.items():
         if re.fullmatch(_PREFIX + pattern + _SUFFIX, text, re.I):
             return Intent("clock", {"kind": kind})
+    for section, pattern in _RUNTIME.items():
+        if re.fullmatch(_PREFIX + pattern + _SUFFIX, text, re.I):
+            return Intent("runtime.inspect", {"section": section})
     for name, pattern in _READ.items():
         if re.fullmatch(_PREFIX + pattern + _SUFFIX, text, re.I):
             return Intent(name, {})

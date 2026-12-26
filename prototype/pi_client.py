@@ -139,6 +139,11 @@ def parse_command(prompt):
     command, _, argument = prompt.partition(" ")
     command = command.lower()
     argument = argument.strip()
+    if command == "/runtime":
+        section = argument.lower() or "status"
+        if section not in ("status", "capabilities", "tasks", "notifications", "permissions", "metrics"):
+            raise ValueError("Usage: /runtime [status|capabilities|tasks|notifications|permissions|metrics]")
+        return {"type": "runtime.inspect", "section": section}
     if command == "/task":
         parts = [part.strip() for part in argument.split("|", 2)]
         if len(parts) != 3 or not all(parts):
@@ -497,7 +502,12 @@ class GatewayConnection:
             try:
                 async with connect(
                     self.url,
-                    additional_headers={"Authorization": f"Bearer {self.key}"},
+                    additional_headers={
+                        "Authorization": f"Bearer {self.key}",
+                        "X-Ripley-Client": "pi-service" if self.background else "standalone",
+                        "X-Ripley-Display": ("enabled" if isinstance(self.screen, FaceScreen) else
+                                             "disabled" if isinstance(self.screen, TerminalOnly) else "unknown"),
+                    },
                     proxy=None,
                     max_size=1_048_576,
                     open_timeout=10,
@@ -572,6 +582,7 @@ def print_help():
                   "/researches           List pending research drafts\n"
                   "/approve-knowledge ID Approve a research draft\n"
                   "/reject-knowledge ID  Reject a research draft\n"
+                  "/runtime [section]    Inspect live runtime or mainframe metrics\n"
                   "/task schedule | tool | argument   Propose a scheduled tool\n"
                   "/tasks                List task permissions\n"
                   "/approve-task ID      Grant exact, bounded permission\n"

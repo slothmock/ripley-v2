@@ -22,6 +22,7 @@ from core.intent import route_intent
 from core.tools import build_registry, ToolError
 from core.reminders import ReminderStore
 from core.automation import AutomationStore
+from core.runtime import RuntimeState, SystemSampler, SAMPLE_INTERVAL
 
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_HISTORY = ROOT / "data" / "history.sqlite3"
 
 
-def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=None, search_provider=None, clock=None):
+def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=None, search_provider=None, clock=None, metrics_sampler=None):
     if not device_key:
         raise RuntimeError("Set RIPLEY_DEVICE_KEY before starting the gateway.")
 
@@ -48,22 +49,44 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
         api.state.conversation = Conversation(
             brain=brain, history=history, memory_reader=api.state.memory.list,
             knowledge_reader=api.state.knowledge.list,
+            runtime_reader=lambda: api.state.runtime.compact(),
         )
         api.state.reminders = ReminderStore(history_path, **({"clock": lambda: clock().timestamp()} if clock else {}))
         api.state.automation = AutomationStore(history_path, **({"clock": lambda: clock().timestamp()} if clock else {}))
         api.state.automation.recover()
+        api.state.runtime = RuntimeState(
+            history_path, brain=api.state.conversation.brain,
+            research_configured=(bool(api.state.search_provider.api_key.strip())
+                                 if isinstance(api.state.search_provider, TavilySearch) else True),
+            **({"now": clock} if clock is not None else {}),
+        )
         api.state.tools = build_registry(
             brain=api.state.conversation.brain, memory=api.state.memory,
             knowledge=api.state.knowledge, proposals=api.state.proposals,
             research=api.state.research, search_provider=api.state.search_provider,
-            reminders=api.state.reminders, automation=api.state.automation,
+            reminders=api.state.reminders, automation=api.state.automation, runtime=api.state.runtime,
             **({"now": clock} if clock is not None else {}),
         )
+        api.state.runtime.tools = api.state.tools.names
+        sampler = metrics_sampler if metrics_sampler is not None else SystemSampler()
+
+        async def sample_metrics():
+            while True:
+                try:
+                    api.state.runtime.set_metrics(await asyncio.to_thread(sampler))
+                except Exception:
+                    # A failed sample must not leave old numbers looking fresh.
+                    api.state.runtime.set_metrics(None)
+                    logger.warning("Mainframe measurement failed")
+                await asyncio.sleep(SAMPLE_INTERVAL)
+
         async def schedule():
             while True:
                 try:
                     api.state.reminders.tick()
+                    api.state.runtime.workers["reminders"] = "ready"
                 except (sqlite3.Error, ValueError):
+                    api.state.runtime.workers["reminders"] = "retrying"
                     logger.exception("Reminder scheduler failed; will retry")
                 await asyncio.sleep(1)
 
@@ -75,21 +98,32 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                         api.state.automation.recover()
                         recover = False
                     await api.state.conversation.execute_scheduled(api.state.tools, api.state.automation)
+                    api.state.runtime.workers["automation"] = "ready"
                 except (sqlite3.Error, ValueError):
                     # A claim may have survived an unsuccessful result commit;
                     # preserve the at-most-once policy even after DB recovery.
                     recover = True
+                    api.state.runtime.workers["automation"] = "retrying"
                     logger.exception("Scheduled task storage failed; will check again")
                 await asyncio.sleep(1)
 
         scheduler = asyncio.create_task(schedule())
         worker = asyncio.create_task(automate())
+        monitor = asyncio.create_task(sample_metrics())
+        def worker_done(name, task):
+            api.state.runtime.workers[name] = "stopped" if task.cancelled() else "failed"
+            if not task.cancelled():
+                logger.error("%s worker stopped unexpectedly", name)
+                task.exception()  # Retrieve the exception without exposing its contents.
+        scheduler.add_done_callback(lambda task: worker_done("reminders", task))
+        worker.add_done_callback(lambda task: worker_done("automation", task))
         try:
             yield
         finally:
             scheduler.cancel()
             worker.cancel()
-            await asyncio.gather(scheduler, worker, return_exceptions=True)
+            monitor.cancel()
+            await asyncio.gather(scheduler, worker, monitor, return_exceptions=True)
 
     api = FastAPI(title="Ripley Gateway", lifespan=lifespan)
 
@@ -106,6 +140,8 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
             return
 
         await websocket.accept()
+        api.state.runtime.connect(websocket, websocket.headers.get("x-ripley-client"),
+                                  websocket.headers.get("x-ripley-display"))
         conversation = api.state.conversation
 
         try:
@@ -197,6 +233,19 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                         await websocket.send_json({
                             "type": "error", "message": "Memory or knowledge operation failed.",
                         })
+                    continue
+
+                if kind == "runtime.inspect":
+                    try:
+                        result = await api.state.tools.invoke(
+                            kind, {"section": message.get("section")},
+                            origin="explicit_command", prompt="",
+                        )
+                        await websocket.send_json({"type": "text.delta", "text": result.answer})
+                        await websocket.send_json({"type": "text.done"})
+                        await websocket.send_json({"type": "state", "state": "idle"})
+                    except ValueError as exc:
+                        await websocket.send_json({"type": "error", "message": str(exc)})
                     continue
 
                 if kind in ("task.propose", "task.approve", "task.reject", "task.revoke",
@@ -323,10 +372,17 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                 try:
                     intent = route_intent(prompt)
                     if intent is not None:
-                        result = await conversation.execute_tool(
-                            api.state.tools, intent.tool, intent.arguments,
-                            origin="user_intent", prompt=prompt, save=True,
-                        )
+                        if intent.tool == "runtime.inspect":
+                            # Read live state even during a scheduled model run.
+                            # Do not persist volatile measurements as dialogue history.
+                            result = await api.state.tools.invoke(
+                                intent.tool, intent.arguments, origin="user_intent", prompt=prompt,
+                            )
+                        else:
+                            result = await conversation.execute_tool(
+                                api.state.tools, intent.tool, intent.arguments,
+                                origin="user_intent", prompt=prompt, save=True,
+                            )
                         if not result.report_only:
                             # Same streaming protocol; no Pi/client changes.
                             await websocket.send_json({"type": "text.delta", "text": result.answer})
@@ -389,6 +445,8 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
 
         except WebSocketDisconnect:
             logger.info("Ripley client disconnected")
+        finally:
+            api.state.runtime.disconnect(websocket)
 
     return api
 

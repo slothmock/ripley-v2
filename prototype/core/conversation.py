@@ -26,6 +26,7 @@ MAX_RECENT_TURNS = 24
 MAX_MEMORY_CONTEXT = 1400
 MAX_KNOWLEDGE_CONTEXT = 1000
 MAX_REFERENCE_CONTEXT = 1800
+MAX_RUNTIME_CONTEXT = 512
 
 
 class ContextBudgetError(ValueError):
@@ -39,7 +40,8 @@ def message_cost(content: str) -> int:
 def build_context(personality: str, turns: list[Turn], prompt: str,
                   budget: int = INPUT_BUDGET, *,
                   memories: list[ApprovedMemory] | None = None,
-                  knowledge: list[Knowledge] | None = None) -> list[dict[str, str]]:
+                  knowledge: list[Knowledge] | None = None,
+                  runtime: dict | None = None) -> list[dict[str, str]]:
     remaining = budget - TEMPLATE_RESERVE - message_cost(personality) - message_cost(prompt)
     if remaining < 0:
         raise ContextBudgetError("Message is too large for the context budget. Try a shorter message.")
@@ -50,9 +52,12 @@ def build_context(personality: str, turns: list[Turn], prompt: str,
     current = prompt
     selected_memories = []
     selected_knowledge = []
+    selected_runtime = None
 
     def envelope(memory_entries, knowledge_entries):
         data = {}
+        if selected_runtime is not None:
+            data["runtime_state"] = selected_runtime
         if memory_entries:
             data["approved_memory"] = memory_entries
         if knowledge_entries:
@@ -61,6 +66,14 @@ def build_context(personality: str, turns: list[Turn], prompt: str,
         return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
     allowance = min(remaining, MAX_REFERENCE_CONTEXT)
+    if runtime:
+        selected_runtime = runtime
+        candidate = envelope([], [])
+        if message_cost(candidate) - message_cost(prompt) <= min(allowance, MAX_RUNTIME_CONTEXT):
+            current = candidate
+        else:
+            selected_runtime = None
+    runtime_cost = message_cost(current) - message_cost(prompt)
     for record in rank_memories(knowledge or [], prompt):
         entry = {"key": record.key, "statement": record.statement,
                  "reference": record.reference, "reviewed_at": record.reviewed_at,
@@ -68,7 +81,7 @@ def build_context(personality: str, turns: list[Turn], prompt: str,
         if record.origin == "research":
             entry["origin"] = "research_with_user_approval"
         candidate = envelope(selected_memories, [*selected_knowledge, entry])
-        if message_cost(candidate) - message_cost(prompt) <= min(allowance, MAX_KNOWLEDGE_CONTEXT):
+        if message_cost(candidate) - message_cost(prompt) <= min(allowance, MAX_KNOWLEDGE_CONTEXT + runtime_cost):
             selected_knowledge.append(entry)
             current = candidate
 
@@ -107,12 +120,14 @@ class Conversation:
 
     def __init__(self, brain: Brain | None = None, *, history: History | None = None,
                  memory_reader: Callable[[], list[ApprovedMemory]] | None = None,
-                 knowledge_reader: Callable[[], list[Knowledge]] | None = None):
+                 knowledge_reader: Callable[[], list[Knowledge]] | None = None,
+                 runtime_reader: Callable[[], dict] | None = None):
         self.brain = brain if brain is not None else Brain()
         self.history = history if history is not None else MemoryHistory()
         self._lock = asyncio.Lock()
         self._memory_reader = memory_reader
         self._knowledge_reader = knowledge_reader
+        self._runtime_reader = runtime_reader
 
     async def reset(self) -> None:
         """Delete the current transcript; keep the personality."""
@@ -165,6 +180,7 @@ class Conversation:
                 load_personality(), self.history.recent(MAX_RECENT_TURNS), prompt,
                 memories=self._memory_reader() if self._memory_reader else None,
                 knowledge=self._knowledge_reader() if self._knowledge_reader else None,
+                runtime=self._runtime_reader() if self._runtime_reader else None,
             )
             chunks: list[str] = []
             parser = ProposalStream()

@@ -687,6 +687,71 @@ The update creates two new SQLite tables automatically and requires no new
 dependencies, ports or systemd changes. Update both the mainframe and Pi, then
 restart the gateway and device service.
 
+## Runtime self-awareness
+
+Ripley can inspect actual live gateway state without sending a request to
+Ollama. Examples of ordinary chat requests:
+
+| Request | Runtime section |
+| --- | --- |
+| How long have you been online? | status |
+| What are you capable of? | capabilities |
+| What tasks are you working on? | tasks |
+| Have you got any outstanding notifications? | notifications |
+| What permissions have I given you? | permissions |
+| How's the mainframe performing? | metrics |
+
+Use `/runtime` for status or
+`/runtime status|capabilities|tasks|notifications|permissions|metrics`
+with one section name (e.g. `/runtime metrics`). These read-only tools
+do not need the inference lock and do not append volatile status reports
+to chat history. A single Pi WebSocket still handles requests sequentially.
+Permissions and running-task counts come from SQLite using read-only
+queries, filtering expired grants; no task is approved, claimed, revoked
+or acknowledged by inspection.
+
+The gateway records its process uptime with a monotonic clock and tracks
+authenticated WebSocket sessions. Updated Pi clients report their role
+and whether the TFT is enabled in the authenticated handshake headers.
+The gateway cannot verify the display or hardware's physical condition
+from these hints. A Pi session duration is not Pi boot uptime. Older
+clients remain compatible and appear as unidentified connections.
+The configured model name and research configuration are not health checks;
+a provider can be configured and still be unreachable.
+
+The mainframe samples physical CPU utilization and RAM via psutil, and
+available NVIDIA GPU utilization, VRAM and temperatures via a fixed
+read-only nvidia-smi query. The latter is executed without a shell or
+user-controlled arguments, with a three-second timeout. Measurements run
+in a background thread roughly every ten seconds; samples older than
+35 seconds are treated as stale. CPU temperature is available only on
+supported host sensors (often unavailable on Windows). RAM usage is total
+minus available physical memory; GPU figures describe the whole GPU,
+not exclusively Ollama or Ripley. Missing driver utilities, unsupported
+sensors and failed samples are reported as unavailable, never guessed.
+No new hardware-control tool is exposed.
+
+A compact scalar runtime_state snapshot is included in ordinary Ollama
+chat context when budget permits (at most 512 UTF-8 bytes of added context,
+within the existing total budget). It reports observed session counts,
+scheduler status, unread counts, active permissions and fresh sampled
+metrics. It does not include query text, private reminder text, credentials,
+IP addresses, permission IDs or provider secrets. It is not persisted in
+history or forwarded to web research or scheduled tools. Explicit runtime
+queries return actual results directly rather than asking the model to
+interpret measurements. The snapshot never changes permissions or expands
+the scheduled tool allowlist.
+
+Update both the mainframe and Pi. Install the new lightweight mainframe
+dependency, from prototype on Windows:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-mainframe.txt
+```
+
+Restart the gateway and the existing Pi service. No new ports, Pi
+dependencies, database tables or systemd changes are required.
+
 ## Protocol
 
 Authenticated WebSocket at /ws. Authorization: Bearer device key.
@@ -712,6 +777,8 @@ List/inbox return events with items followed by idle; create/cancel/ack
 use text.delta/text.done/idle. Task protocol operations are task.propose, task.approve, task.reject, task.revoke,
 task.list and task.runs. Task events use the existing sequential turn transport.
 There are no unsolicited WebSocket frames.
+Authenticated runtime.inspect accepts a section and returns text.delta/text.done/idle.
+Client role/display hints use X-Ripley-Client and X-Ripley-Display headers.
 The Pi inbox polling is enabled only if the initial gateway handshake
 advertises reminders. GET /health checks the gateway process, not Ollama readiness.
 

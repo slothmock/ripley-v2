@@ -39,6 +39,10 @@ class ToolRegistry:
         if len(self._specs) != len(specs):
             raise ValueError("Duplicate tool name")
 
+    @property
+    def names(self):
+        return frozenset(self._specs)
+
     async def invoke(self, name, arguments, *, origin, prompt, run_id=None):
         spec = self._specs.get(name) if isinstance(name, str) else None
         if spec is None:
@@ -58,7 +62,7 @@ class ToolRegistry:
 
 
 def build_registry(*, brain, memory, knowledge, proposals, research, search_provider,
-                   now=lambda: datetime.now().astimezone(), reminders=None, automation=None):
+                   now=lambda: datetime.now().astimezone(), reminders=None, automation=None, runtime=None):
     async def clock(args, prompt):
         current = now()
         if args["kind"] == "time":
@@ -151,6 +155,9 @@ def build_registry(*, brain, memory, knowledge, proposals, research, search_prov
         return ToolResult("A task proposal is ready for approval. It has not been scheduled.",
                           ({"type": "task.proposal", "item": item},))
 
+    async def inspect_runtime(args, prompt):
+        return ToolResult(runtime.describe(args["section"]))
+
     user = frozenset({"user_intent"})
     specs = [
         ToolSpec("clock", frozenset({"kind"}), frozenset({"user_intent", "scheduled"}), clock),
@@ -170,4 +177,7 @@ def build_registry(*, brain, memory, knowledge, proposals, research, search_prov
     if automation is not None:
         specs.append(ToolSpec("task.propose", frozenset({"tool", "argument", "schedule"}),
                               frozenset({"user_intent", "explicit_command", "model_proposal"}), propose_task))
+    if runtime is not None:
+        specs.append(ToolSpec("runtime.inspect", frozenset({"section"}),
+                              frozenset({"user_intent", "explicit_command"}), inspect_runtime))
     return ToolRegistry(specs, scheduled_authorizer=automation.authorized if automation else None)
