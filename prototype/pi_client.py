@@ -89,6 +89,29 @@ def parse_command(prompt):
         if not argument:
             raise ValueError("Usage: /forget key")
         return {"type": "memory.forget", "key": argument}
+    if command in ("/approve", "/reject"):
+        if not argument:
+            raise ValueError(f"Usage: {command} proposal_id")
+        return {"type": "memory." + command[1:], "id": argument}
+    if command == "/proposals":
+        if argument:
+            raise ValueError("Usage: /proposals")
+        return {"type": "memory.proposals"}
+    if command == "/verify":
+        key, separator, remainder = argument.partition("=")
+        statement, divider, reference = remainder.rpartition("|")
+        if not separator or not divider or not all(part.strip() for part in (key, statement, reference)):
+            raise ValueError("Usage: /verify key = statement | source reference")
+        return {"type": "knowledge.verify", "key": key.strip(),
+                "statement": statement.strip(), "reference": reference.strip()}
+    if command == "/knowledge":
+        if argument:
+            raise ValueError("Usage: /knowledge")
+        return {"type": "knowledge.list"}
+    if command == "/unverify":
+        if not argument:
+            raise ValueError("Usage: /unverify key")
+        return {"type": "knowledge.remove", "key": argument}
     if command == "/reset" and not argument:
         return {"type": "reset"}
     return {"type": "chat", "text": prompt}
@@ -113,8 +136,33 @@ def print_memory_result(event):
             print(f"[Removed approved memory: {event['key']}]")
         else:
             print(f"[No approved memory with key: {event['key']}]")
+    elif action == "rejected":
+        print(f"[Rejected memory proposal: {event['id']}]")
+    elif action == "proposals":
+        items = event.get("items", [])
+        if not items:
+            print("[No pending memory proposals.]")
+        for item in items:
+            print_proposal(item)
+    elif action == "knowledge.verify":
+        item = event["item"]
+        print(f"[Saved user-reviewed knowledge: {item['key']} = {item['statement']}]")
+        print(f"  Source reference: {item['reference']}")
+    elif action == "knowledge.list":
+        items = event.get("items", [])
+        if not items:
+            print("[No reviewed knowledge.]")
+        for item in items:
+            print(f"  {item['key']} = {item['statement']} | {item['reference']} ({item['reviewed_at']})")
+    elif action == "knowledge.remove":
+        print(f"[{'Removed' if event.get('removed') else 'Not found:'} reviewed knowledge: {event['key']}]")
     else:
         raise ValueError("Unexpected memory result")
+
+
+def print_proposal(item):
+    print(f"\n[Ripley requests permission to remember: {item['key']} = {item['value']}]")
+    print(f"  /approve {item['id']}   or   /reject {item['id']}")
 
 
 async def receive_turn(socket, screen):
@@ -148,6 +196,8 @@ async def receive_turn(socket, screen):
                     print(chunk, end="", flush=True)
             elif kind == "memory.result":
                 print_memory_result(event)
+            elif kind == "memory.proposal":
+                print_proposal(event)
             elif kind == "text.done":
                 # Wait for idle; completion alone doesn't end the gateway turn.
                 continue
@@ -286,7 +336,13 @@ async def console_loop(connection, prompt_reader=read_prompt):
             print("/remember key = value   Approve or replace a memory\n"
                   "/memories             List approved memories\n"
                   "/forget key           Remove an approved memory\n"
-                  "/reset                Clear conversation history (keep memories)\n"
+                  "/proposals            List pending memory requests\n"
+                  "/approve ID           Save an exact proposed memory\n"
+                  "/reject ID            Discard a memory request\n"
+                  "/verify key = statement | reference   Add user-reviewed knowledge\n"
+                  "/knowledge            List reviewed knowledge\n"
+                  "/unverify key         Remove reviewed knowledge\n"
+                  "/reset                Clear chat (keep memory and knowledge)\n"
                   "/exit                 Disconnect")
             continue
         socket = connection.socket

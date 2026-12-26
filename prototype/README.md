@@ -91,7 +91,7 @@ Once networking works, launch the normal client to animate the face while all ch
 ```
 
 Type a message, /help for available commands, /reset to delete the saved
-conversation (but keep approved memory), or /exit to disconnect.
+conversation (but keep approved memory and reviewed knowledge), or /exit to disconnect.
 This interactive version is not suitable for cron: it needs terminal stdin.
 Automatic startup, microphone input and speakers are later work.
 
@@ -241,13 +241,15 @@ From the Pi console, use these commands:
 
 The command itself is the approval; the gateway processes it directly,
 without sending it to Ollama. Ordinary chat (even "remember my name")
-and model-written text cannot create, edit or delete an entry. The model
-is given read-only memory context, not memory-writing tools. Receipts
+and model-written text cannot create, edit or delete an approved entry.
+The model is given read-only memory context and may propose an entry,
+which remains unsaved until an explicit /approve command. Receipts
 come from the gateway after a successful SQLite operation. On reconnect,
 inspect `/memories` if a receipt was interrupted; commands are not replayed.
 
 Each entry stores the canonical key, literal trimmed user value, UTC
-approval timestamp, and gateway-assigned source `authenticated_user_command`.
+approval timestamp, gateway-assigned source `authenticated_user_command`,
+and origin (`direct` or `proposal`). Existing databases migrate automatically.
 Keys are case-insensitive ASCII letters/digits/dot/underscore/hyphen
 (1–48 characters); values must be printable single-line text up to
 400 UTF-8 bytes. A key is unique, so corrections replace rather than
@@ -255,7 +257,9 @@ accumulate competing approved values. The store holds up to 100 entries.
 
 For each reply, deterministic keyword overlap with keys/values ranks
 entries, with recency used for ties. Up to 1400 additional UTF-8 budget
-units of entries are included before selecting recent conversation turns.
+units of memory and 1000 of knowledge can be included, with a combined
+limit of 1800 and the overall context budget still applying. Knowledge
+is selected first, then memory, then recent complete conversation turns.
 The gateway places entries in a structured user-role context alongside
 the actual current prompt, not in the system personality. The context
 is not written back into the conversation transcript. Some entries may be
@@ -273,16 +277,77 @@ all authorized clients). The local plaintext database is not committed
 to Git. There is no secure erasure, encryption, or per-user access control
 beyond the shared gateway key.
 
+## Memory approval requests
+
+Ripley can suggest a memory only by appending a structured marker with a
+proposed key to an otherwise normal completed reply. The streaming
+parser removes the marker from the visible reply and transcript.
+No model-provided value is accepted: the pending value is the original
+current user message, trimmed and validated as printable single-line
+text (maximum 400 UTF-8 bytes). The gateway asks for approval in the
+console with the exact key and value.
+
+| Command | Effect |
+| --- | --- |
+| `/proposals` | List pending requests |
+| `/approve ID` | Save that exact proposed entry |
+| `/reject ID` | Discard the pending request |
+
+Nothing is written to approved memory until /approve is received from an
+authenticated client. A proposal cannot replace an existing key; use
+/remember explicitly to do that. Proposal IDs are single-use, expire
+after 15 minutes and are kept only in memory (up to 20 pending). They
+survive client reconnects but not gateway restarts; /reset clears pending
+requests. Approval is not queued or replayed after disconnection.
+The model may fail to follow the proposal format; malformed or oversized
+requests do not create memory. This is optional model behavior requiring
+live model testing, not a guaranteed semantic extraction system.
+
+## Verified knowledge (human-reviewed)
+
+The separate `verified_knowledge` table is for source-backed claims
+you have personally checked, not personal preferences or model guesses.
+Example command syntax:
+
+```text
+/verify display_resolution = 128 x 160 pixels | Display datasheet, specifications section
+/knowledge
+/unverify display_resolution
+```
+
+Only authenticated users can enter or remove these records. The command
+is your attestation that you checked the reference; the gateway does
+not fetch, authenticate or independently verify it. Each record has a
+unique key, statement, nonempty source reference, UTC review timestamp
+and server-assigned `authenticated_user_review` provenance. A new
+/verify with the same key replaces the prior review. Up to 100 records
+are supported (400 UTF-8 bytes each for statement and reference).
+
+The context labels these records as human-reviewed, not independently
+verified, separately from user-reported memory. Ripley is instructed
+to attribute claims to their reference, distinguish inference and
+uncertainty, and never invent sources or claim to have consulted them.
+No model-written output can add a verified record. The system does not
+automatically check source accuracy, expiry or conflicting claims.
+Knowledge survives reboot, /reset and /forget; /unverify removes only
+the selected record (not historical mentions or backups).
+
 ## Protocol
 
 Authenticated WebSocket at /ws. Authorization: Bearer device key.
 Clients send JSON objects such as {"type":"chat","text":"Hello"} or
 {"type":"reset"}. The gateway streams state (idle/thinking), text.delta,
 text.done, and error events. The initial idle state advertises
-`"history":"persistent"` and `"memory":"explicit"`. Reset success includes
+`"history":"persistent"`, `"memory":"explicit"`, `"knowledge":"user_reviewed"`
+and `"proposals":"explicit"`. Reset success includes
 `"history_reset":true`. Approved memory commands are `memory.remember`
 (key, value), `memory.list`, and `memory.forget` (key). Successful operations
 return `memory.result` followed by idle; validation failures return error.
+Optional suggestions arrive as `memory.proposal` events after text.done.
+Manage them via `memory.proposals`, `memory.approve` and `memory.reject`
+(ID required for approve/reject). Knowledge commands are
+`knowledge.verify`, `knowledge.list`, and `knowledge.remove`. They use the
+same command-result envelope and never enter inference.
 GET /health checks the gateway process, not Ollama readiness.
 
 ## Tests

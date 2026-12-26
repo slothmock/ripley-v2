@@ -11,6 +11,8 @@ import httpx
 from core.brain import Brain
 from core.history import History, MemoryHistory, Turn
 from core.memory import ApprovedMemory, rank_memories
+from core.knowledge import Knowledge
+from core.proposals import ProposalStream
 from core.personality import load_personality
 
 # Deliberately conservative estimate, not a model-specific tokenizer.
@@ -20,6 +22,8 @@ TEMPLATE_RESERVE = 256
 MESSAGE_RESERVE = 32
 MAX_RECENT_TURNS = 24
 MAX_MEMORY_CONTEXT = 1400
+MAX_KNOWLEDGE_CONTEXT = 1000
+MAX_REFERENCE_CONTEXT = 1800
 
 
 class ContextBudgetError(ValueError):
@@ -32,7 +36,8 @@ def message_cost(content: str) -> int:
 
 def build_context(personality: str, turns: list[Turn], prompt: str,
                   budget: int = INPUT_BUDGET, *,
-                  memories: list[ApprovedMemory] | None = None) -> list[dict[str, str]]:
+                  memories: list[ApprovedMemory] | None = None,
+                  knowledge: list[Knowledge] | None = None) -> list[dict[str, str]]:
     remaining = budget - TEMPLATE_RESERVE - message_cost(personality) - message_cost(prompt)
     if remaining < 0:
         raise ContextBudgetError("Message is too large for the context budget. Try a shorter message.")
@@ -42,14 +47,33 @@ def build_context(personality: str, turns: list[Turn], prompt: str,
     # prompt below, not this synthetic context envelope.
     current = prompt
     selected_memories = []
-    allowance = min(remaining, MAX_MEMORY_CONTEXT)
+    selected_knowledge = []
+
+    def envelope(memory_entries, knowledge_entries):
+        data = {}
+        if memory_entries:
+            data["approved_memory"] = memory_entries
+        if knowledge_entries:
+            data["reviewed_knowledge"] = knowledge_entries
+        data["current_user_message"] = prompt
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+    allowance = min(remaining, MAX_REFERENCE_CONTEXT)
+    for record in rank_memories(knowledge or [], prompt):
+        entry = {"key": record.key, "statement": record.statement,
+                 "reference": record.reference, "reviewed_at": record.reviewed_at,
+                 "source": "user_reviewed_not_independently_verified"}
+        candidate = envelope(selected_memories, [*selected_knowledge, entry])
+        if message_cost(candidate) - message_cost(prompt) <= min(allowance, MAX_KNOWLEDGE_CONTEXT):
+            selected_knowledge.append(entry)
+            current = candidate
+
+    knowledge_cost = message_cost(current) - message_cost(prompt)
     for memory in rank_memories(memories or [], prompt):
         entry = {"key": memory.key, "value": memory.value, "source": "user_approved"}
-        candidate = json.dumps({
-            "approved_memory": [*selected_memories, entry],
-            "current_user_message": prompt,
-        }, ensure_ascii=False, separators=(",", ":"))
-        if message_cost(candidate) - message_cost(prompt) <= allowance:
+        candidate = envelope([*selected_memories, entry], selected_knowledge)
+        added = message_cost(candidate) - message_cost(prompt)
+        if added <= allowance and added - knowledge_cost <= MAX_MEMORY_CONTEXT:
             selected_memories.append(entry)
             current = candidate
     remaining -= message_cost(current) - message_cost(prompt)
@@ -78,18 +102,20 @@ class Conversation:
     """Serialize turns and resets across all clients of this companion."""
 
     def __init__(self, brain: Brain | None = None, *, history: History | None = None,
-                 memory_reader: Callable[[], list[ApprovedMemory]] | None = None):
+                 memory_reader: Callable[[], list[ApprovedMemory]] | None = None,
+                 knowledge_reader: Callable[[], list[Knowledge]] | None = None):
         self.brain = brain if brain is not None else Brain()
         self.history = history if history is not None else MemoryHistory()
         self._lock = asyncio.Lock()
         self._memory_reader = memory_reader
+        self._knowledge_reader = knowledge_reader
 
     async def reset(self) -> None:
         """Delete the current transcript; keep the personality."""
         async with self._lock:
             self.history.clear()
 
-    async def reply(self, prompt: str) -> AsyncIterator[str]:
+    async def reply(self, prompt: str, *, on_proposal=None) -> AsyncIterator[str]:
         """Stream a response, persist its completed pair before acknowledging done."""
         prompt = prompt.strip()
         if not prompt:
@@ -99,17 +125,28 @@ class Conversation:
             pending = build_context(
                 load_personality(), self.history.recent(MAX_RECENT_TURNS), prompt,
                 memories=self._memory_reader() if self._memory_reader else None,
+                knowledge=self._knowledge_reader() if self._knowledge_reader else None,
             )
             chunks: list[str] = []
+            parser = ProposalStream()
             async with aclosing(self.brain.stream(pending)) as stream:
                 async for chunk in stream:
-                    chunks.append(chunk)
-                    yield chunk
+                    visible = parser.feed(chunk)
+                    if visible:
+                        chunks.append(visible)
+                        yield visible
+            tail = parser.finish()
+            if tail:
+                chunks.append(tail)
+                yield tail
 
             reply = "".join(chunks)
             if not reply.strip():
                 raise RuntimeError("Ollama returned an empty response")
             self.history.append(prompt, reply)
+            key = parser.key()
+            if key is not None and on_proposal is not None:
+                on_proposal(key, prompt)
 
 
 async def main() -> None:

@@ -14,6 +14,8 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from core.conversation import ContextBudgetError, Conversation
 from core.history import SQLiteHistory
 from core.memory import SQLiteMemory, normalize_key
+from core.knowledge import SQLiteKnowledge
+from core.proposals import PendingProposals
 
 
 logger = logging.getLogger(__name__)
@@ -31,8 +33,11 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
         # Fail at startup if we cannot open the history; never silently forget.
         history = SQLiteHistory(history_path)
         api.state.memory = SQLiteMemory(history_path)
+        api.state.knowledge = SQLiteKnowledge(history_path)
+        api.state.proposals = PendingProposals()
         api.state.conversation = Conversation(
             brain=brain, history=history, memory_reader=api.state.memory.list,
+            knowledge_reader=api.state.knowledge.list,
         )
         yield
 
@@ -56,6 +61,7 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
         try:
             await websocket.send_json({
                 "type": "state", "state": "idle", "history": "persistent", "memory": "explicit",
+                "knowledge": "user_reviewed", "proposals": "explicit",
             })
 
             while True:
@@ -78,7 +84,9 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                 kind = message.get("type")
                 # Only authenticated, explicit protocol commands enter this
                 # branch. Chat and streamed model output cannot write here.
-                if kind in ("memory.remember", "memory.list", "memory.forget"):
+                if kind in ("memory.remember", "memory.list", "memory.forget",
+                            "memory.approve", "memory.reject", "memory.proposals",
+                            "knowledge.verify", "knowledge.list", "knowledge.remove"):
                     try:
                         if kind == "memory.remember":
                             memory, replaced = api.state.memory.remember(
@@ -90,18 +98,43 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                             result = {"action": "list", "items": [
                                 asdict(item) for item in api.state.memory.list()
                             ]}
-                        else:
+                        elif kind == "memory.forget":
                             key = normalize_key(message.get("key"))
                             result = {"action": "forget", "key": key,
                                       "removed": api.state.memory.forget(key)}
+                        elif kind == "memory.approve":
+                            record = api.state.proposals.approve(message.get("id"), api.state.memory)
+                            result = {"action": "remember", "item": asdict(record), "replaced": False}
+                        elif kind == "memory.reject":
+                            api.state.proposals.reject(message.get("id"))
+                            result = {"action": "rejected", "id": message.get("id")}
+                        elif kind == "memory.proposals":
+                            result = {"action": "proposals", "items": [
+                                {"id": item.id, "key": item.key, "value": item.value}
+                                for item in api.state.proposals.list()
+                            ]}
+                        elif kind == "knowledge.verify":
+                            record, replaced = api.state.knowledge.verify(
+                                message.get("key"), message.get("statement"), message.get("reference")
+                            )
+                            result = {"action": "knowledge.verify", "item": asdict(record),
+                                      "replaced": replaced}
+                        elif kind == "knowledge.list":
+                            result = {"action": "knowledge.list", "items": [
+                                asdict(item) for item in api.state.knowledge.list()
+                            ]}
+                        else:
+                            key = normalize_key(message.get("key"))
+                            result = {"action": "knowledge.remove", "key": key,
+                                      "removed": api.state.knowledge.remove(key)}
                         await websocket.send_json({"type": "memory.result", **result})
                         await websocket.send_json({"type": "state", "state": "idle"})
                     except ValueError as exc:
                         await websocket.send_json({"type": "error", "message": str(exc)})
                     except sqlite3.Error:
-                        logger.exception("Ripley approved memory operation failed")
+                        logger.exception("Ripley memory or knowledge operation failed")
                         await websocket.send_json({
-                            "type": "error", "message": "Approved memory operation failed.",
+                            "type": "error", "message": "Memory or knowledge operation failed.",
                         })
                     continue
 
@@ -115,6 +148,7 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                             "message": "Could not reset saved history. Check the mainframe logs.",
                         })
                     else:
+                        api.state.proposals.clear()
                         await websocket.send_json({
                             "type": "state", "state": "idle", "history_reset": True,
                         })
@@ -136,7 +170,16 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                 await websocket.send_json({"type": "state", "state": "thinking"})
 
                 try:
-                    async with aclosing(conversation.reply(prompt)) as stream:
+                    proposals = []
+
+                    def propose(key, original_prompt):
+                        if any(item.key == key for item in api.state.memory.list()):
+                            return
+                        pending = api.state.proposals.add(key, original_prompt)
+                        if pending:
+                            proposals.append(pending)
+
+                    async with aclosing(conversation.reply(prompt, on_proposal=propose)) as stream:
                         async for chunk in stream:
                             await websocket.send_json({
                                 "type": "text.delta",
@@ -144,6 +187,11 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                             })
 
                     await websocket.send_json({"type": "text.done"})
+                    for item in proposals:
+                        await websocket.send_json({
+                            "type": "memory.proposal", "id": item.id,
+                            "key": item.key, "value": item.value,
+                        })
 
                 except WebSocketDisconnect:
                     raise
