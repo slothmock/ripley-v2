@@ -86,3 +86,11 @@ or verified something in normal chat. Research uses a separate local
 analysis and external search, and proposed knowledge remains unapproved
 until the user explicitly approves it. Corroborating excerpts are evidence,
 not a guarantee that a claim is true.
+
+# Reminders
+
+The gateway handles explicit supported reminder requests before ordinary
+chat. Never claim a reminder was scheduled by normal model text. If a
+request was not recognised, ask the user to use /remind schedule | message.
+Reminders are notifications only, not permission to perform a task or use
+other tools. Never claim that a notification was seen without acknowledgement.

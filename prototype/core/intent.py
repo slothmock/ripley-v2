@@ -25,6 +25,12 @@ _RESEARCH = re.compile(
     _PREFIX + r"(?:research\s+|look up\s+|find out\s+(?=(?:when|where|what|who|why|how|whether|if)\b)|search (?:the web|online|the internet) for\s+|"
     r"(?:check|verify) (?:online|on the web)\s+)(?P<query>.+)", re.I
 )
+_REMINDER = re.compile(
+    _PREFIX + r"remind me (?P<schedule>(?:in|every) [1-9][0-9]{0,5} (?:seconds?|minutes?|hours?|days?)|"
+    r"(?:today|tomorrow) at \d{2}:\d{2}|at \d{4}-\d{2}-\d{2} \d{2}:\d{2}|"
+    r"every (?:day|monday|tuesday|wednesday|thursday|friday|saturday|sunday) at \d{2}:\d{2})"
+    r" to (?P<message>.+)", re.I
+)
 _REMEMBER = re.compile(_PREFIX + r"remember (?:that\s+|this:\s*)(?P<note>.+)", re.I)
 
 
@@ -43,6 +49,13 @@ def route_intent(prompt: str) -> Intent | None:
     for name, pattern in _READ.items():
         if re.fullmatch(_PREFIX + pattern + _SUFFIX, text, re.I):
             return Intent(name, {})
+    match = _REMINDER.fullmatch(text)
+    if match:
+        return Intent("reminder.create", {"schedule": match["schedule"], "message": match["message"]})
+    if re.match(_PREFIX + r"remind me\b", text, re.I):
+        return Intent("reminder.help", {})
+    if re.fullmatch(_PREFIX + r"(?:show me|list|show) (?:my |the )?(?:scheduled tasks|reminders)" + _SUFFIX, text, re.I):
+        return Intent("reminder.list", {})
     match = _REMEMBER.fullmatch(text)
     if match:
         # Preserve the original user utterance exactly; no model-written value.

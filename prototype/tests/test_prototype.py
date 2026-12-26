@@ -125,7 +125,7 @@ class GatewayTests(unittest.TestCase):
     def test_stream_reset_and_validation(self):
         with self.client.websocket_connect("/ws", headers=self.headers) as ws:
             self.assertEqual(ws.receive_json(), {"type": "state", "state": "idle", "history": "persistent", "memory": "explicit",
-                                                "knowledge": "user_reviewed", "proposals": "explicit"})
+                                                "knowledge": "user_reviewed", "proposals": "explicit", "reminders": "inbox-v1"})
             ws.send_json({"type": "chat", "text": ""})
             self.assertEqual(ws.receive_json()["type"], "error")
             self.turn(ws, "Hello")

@@ -38,7 +38,45 @@ class DeviceServer:
     def __init__(self, connection):
         self.connection = connection
         self.turn = asyncio.Lock()
+        self.user_busy = False
         self.handlers = set()
+        self.notifications = []
+        self.notification_socket = None
+
+    async def refresh_notifications(self):
+        # A single reader owns the WebSocket at a time. Poll only between
+        # ordinary turns; no unsolicited frames can corrupt chat streams.
+        if self.user_busy or self.turn.locked():
+            return
+        async with self.turn:
+            socket = self.connection.socket
+            if socket is None or not self.connection.reminders_supported:
+                return
+            events = []
+
+            async def collect(event):
+                events.append(event)
+
+            try:
+                await socket.send(json.dumps({"type": "reminder.inbox"}))
+                await asyncio.wait_for(receive_turn(socket, TerminalOnly(), emit=collect, local_output=False), 10)
+                for event in events:
+                    if event.get("type") == "reminder.inbox":
+                        self.notifications = event["items"]
+                        self.notification_socket = socket
+                        setter = getattr(self.connection.screen, "set_notifications", None)
+                        if setter:
+                            setter(len(self.notifications))
+            except (OSError, TimeoutError, WebSocketException, ValueError, KeyError):
+                self.connection.offline(socket)
+                with suppress(OSError, WebSocketException):
+                    await socket.close()
+
+    async def watch_notifications(self):
+        while True:
+            await self.refresh_notifications()
+            await asyncio.sleep(2)
+
 
     async def handle(self, reader, writer):
         task = asyncio.current_task()
@@ -54,7 +92,17 @@ class DeviceServer:
                 command = command.strip()
                 if command.lower() == "/status":
                     await emit({"type": "device.status", "connected": self.connection.socket is not None,
-                                "busy": self.turn.locked()})
+                                "busy": self.user_busy})
+                    await emit({"type": "state", "state": "idle"})
+                    return
+                if command.lower() == "/notifications":
+                    if (self.connection.socket is not None and
+                            not self.connection.reminders_supported):
+                        await emit.error("The connected gateway does not support reminders yet.")
+                        return
+                    await emit({"type": "reminder.inbox", "items": self.notifications,
+                                "cached": (self.connection.socket is None or
+                                           self.notification_socket is not self.connection.socket)})
                     await emit({"type": "state", "state": "idle"})
                     return
                 if command.lower() in ("/exit", "/help"):
@@ -65,24 +113,28 @@ class DeviceServer:
                 await emit.error(str(exc) if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError)
                                  else "Invalid local command")
                 return
-            if self.turn.locked():
+            if self.user_busy:
                 await emit.error("Ripley is busy. Try again after the current turn.")
                 return
-            async with self.turn:
-                socket = self.connection.socket
-                if socket is None:
-                    await emit.error("Offline: message not sent. Try again after reconnection.")
-                    return
-                try:
-                    await socket.send(json.dumps(message))
-                    await receive_turn(socket, SessionScreen(self.connection, socket),
-                                       emit=emit, local_output=False)
-                except (OSError, TimeoutError, WebSocketException, ValueError):
-                    self.connection.offline(socket)
-                    with suppress(OSError, WebSocketException):
-                        await socket.close()
-                    await emit.error("Turn interrupted. Not resent.")
-                    await emit({"type": "state", "state": "idle"})
+            self.user_busy = True
+            try:
+                async with self.turn:
+                    socket = self.connection.socket
+                    if socket is None:
+                        await emit.error("Offline: message not sent. Try again after reconnection.")
+                        return
+                    try:
+                        await socket.send(json.dumps(message))
+                        await receive_turn(socket, SessionScreen(self.connection, socket),
+                                           emit=emit, local_output=False)
+                    except (OSError, TimeoutError, WebSocketException, ValueError):
+                        self.connection.offline(socket)
+                        with suppress(OSError, WebSocketException):
+                            await socket.close()
+                        await emit.error("Turn interrupted. Not resent.")
+                        await emit({"type": "state", "state": "idle"})
+            finally:
+                self.user_busy = False
         except (OSError, TimeoutError):
             pass
         finally:
@@ -101,14 +153,15 @@ async def serve_device(url, key, screen, path, stop, *, retry_initial=1, retry_m
     print(f"Device service listening at {path}", flush=True)
     network = asyncio.create_task(connection.maintain())
     stopping = asyncio.create_task(stop.wait())
+    notifications = asyncio.create_task(device.watch_notifications())
     try:
-        done, _ = await asyncio.wait((network, stopping), return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait((network, stopping, notifications), return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
     finally:
         server.close()
         await server.wait_closed()
-        tasks = [*device.handlers, network, stopping]
+        tasks = [*device.handlers, network, stopping, notifications]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

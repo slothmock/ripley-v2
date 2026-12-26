@@ -1,5 +1,6 @@
 """Authenticated local WebSocket gateway with a durable companion transcript."""
 
+import asyncio
 import hmac
 import logging
 import os
@@ -19,6 +20,7 @@ from core.proposals import PendingProposals
 from core.research import TavilySearch, ResearchError, PendingResearch, draft_payload
 from core.intent import route_intent
 from core.tools import build_registry, ToolError
+from core.reminders import ReminderStore
 
 
 logger = logging.getLogger(__name__)
@@ -46,13 +48,28 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
             brain=brain, history=history, memory_reader=api.state.memory.list,
             knowledge_reader=api.state.knowledge.list,
         )
+        api.state.reminders = ReminderStore(history_path, **({"clock": lambda: clock().timestamp()} if clock else {}))
         api.state.tools = build_registry(
             brain=api.state.conversation.brain, memory=api.state.memory,
             knowledge=api.state.knowledge, proposals=api.state.proposals,
             research=api.state.research, search_provider=api.state.search_provider,
+            reminders=api.state.reminders,
             **({"now": clock} if clock is not None else {}),
         )
-        yield
+        async def schedule():
+            while True:
+                try:
+                    api.state.reminders.tick()
+                except (sqlite3.Error, ValueError):
+                    logger.exception("Reminder scheduler failed; will retry")
+                await asyncio.sleep(1)
+
+        scheduler = asyncio.create_task(schedule())
+        try:
+            yield
+        finally:
+            scheduler.cancel()
+            await asyncio.gather(scheduler, return_exceptions=True)
 
     api = FastAPI(title="Ripley Gateway", lifespan=lifespan)
 
@@ -74,7 +91,7 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
         try:
             await websocket.send_json({
                 "type": "state", "state": "idle", "history": "persistent", "memory": "explicit",
-                "knowledge": "user_reviewed", "proposals": "explicit",
+                "knowledge": "user_reviewed", "proposals": "explicit", "reminders": "inbox-v1",
             })
 
             while True:
@@ -160,6 +177,39 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                         await websocket.send_json({
                             "type": "error", "message": "Memory or knowledge operation failed.",
                         })
+                    continue
+
+                if kind in ("reminder.create", "reminder.list", "reminder.cancel", "reminder.inbox", "reminder.ack"):
+                    try:
+                        store = api.state.reminders
+                        store.tick()
+                        if kind == "reminder.create":
+                            result = await conversation.execute_tool(
+                                api.state.tools, kind, {"schedule": message.get("schedule"), "message": message.get("message")},
+                                origin="explicit_command", prompt="",
+                            )
+                            await websocket.send_json({"type": "text.delta", "text": result.answer})
+                            await websocket.send_json({"type": "text.done"})
+                        elif kind == "reminder.list":
+                            await websocket.send_json({"type": "reminder.list", "items": store.tasks()})
+                        elif kind == "reminder.inbox":
+                            await websocket.send_json({"type": "reminder.inbox", "items": store.inbox()})
+                        elif kind == "reminder.cancel":
+                            if not store.cancel(message.get("id")):
+                                raise ValueError("No active reminder with that ID.")
+                            await websocket.send_json({"type": "text.delta", "text": "Reminder cancelled."})
+                            await websocket.send_json({"type": "text.done"})
+                        elif kind == "reminder.ack":
+                            if not store.acknowledge(message.get("id")):
+                                raise ValueError("No unread notification with that ID.")
+                            await websocket.send_json({"type": "text.delta", "text": "Notification acknowledged."})
+                            await websocket.send_json({"type": "text.done"})
+                        await websocket.send_json({"type": "state", "state": "idle"})
+                    except ValueError as exc:
+                        await websocket.send_json({"type": "error", "message": str(exc)})
+                    except sqlite3.Error:
+                        logger.exception("Reminder operation failed")
+                        await websocket.send_json({"type": "error", "message": "Reminder storage unavailable."})
                     continue
 
                 if kind == "research":

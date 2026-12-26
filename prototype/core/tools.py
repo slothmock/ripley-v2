@@ -53,7 +53,7 @@ class ToolRegistry:
 
 
 def build_registry(*, brain, memory, knowledge, proposals, research, search_provider,
-                   now=lambda: datetime.now().astimezone()):
+                   now=lambda: datetime.now().astimezone(), reminders=None):
     async def clock(args, prompt):
         current = now()
         if args["kind"] == "time":
@@ -121,12 +121,39 @@ def build_registry(*, brain, memory, knowledge, proposals, research, search_prov
         }
         return ToolResult(assessment.answer, (report,), report_only=True)
 
+    async def create_reminder(args, prompt):
+        item = reminders.create(args["schedule"], args["message"])
+        return ToolResult(f"Reminder set for {item['due']}: {item['message']} (ID {item['id']})."
+                          + (" Repeats." if item["rule"] else ""))
+
+    async def help_reminders(args, prompt):
+        return ToolResult("I need an explicit schedule, for example: remind me in 5 minutes to check the oven, "
+                          "or remind me every day at 09:00 to check my calendar. "
+                          "You can also use /remind schedule | message. No reminder was created.")
+
+    async def list_reminders(args, prompt):
+        reminders.tick()
+        items = reminders.tasks()
+        answer = "No scheduled reminders." if not items else "Scheduled reminders:\n" + "\n".join(
+            f"- {item['due']}: {item['message']} ({item['id']})" for item in items[:10])
+        if len(items) > 10:
+            answer += "\nUse /reminders for the full list."
+        return ToolResult(answer)
+
     user = frozenset({"user_intent"})
-    return ToolRegistry([
+    specs = [
         ToolSpec("clock", frozenset({"kind"}), user, clock),
         ToolSpec("memory.list", frozenset(), user, list_memory),
         ToolSpec("knowledge.list", frozenset(), user, list_knowledge),
         ToolSpec("memory.propose", frozenset(), user, propose),
         ToolSpec("memory.suggest", frozenset({"key"}), frozenset({"model_proposal"}), propose),
         ToolSpec("research", frozenset({"query"}), frozenset({"user_intent", "explicit_command"}), search),
-    ])
+    ]
+    if reminders is not None:
+        specs.extend([
+            ToolSpec("reminder.create", frozenset({"schedule", "message"}),
+                     frozenset({"user_intent", "explicit_command"}), create_reminder),
+            ToolSpec("reminder.list", frozenset(), user, list_reminders),
+            ToolSpec("reminder.help", frozenset(), user, help_reminders),
+        ])
+    return ToolRegistry(specs)

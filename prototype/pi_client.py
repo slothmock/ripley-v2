@@ -35,10 +35,17 @@ class FaceScreen:
         self.face = Face("thinking", clock=clock)
         self._status = "Connecting"
         self._neutral_at = None
+        self._notification_count = 0
+        self._reset_until = 0
+
+    def set_notifications(self, count):
+        self._notification_count = count
 
     def set_status(self, status):
         expression = STATUSES[status]
         if status == "Reset":
+            from face import RESET_DURATION
+            self._reset_until = self.clock() + RESET_DURATION
             self._neutral_at = None
             self.face.set_expression("neutral")
             self.face.play_effect("reset")
@@ -59,12 +66,17 @@ class FaceScreen:
         if self._neutral_at is not None and now >= self._neutral_at:
             self._neutral_at = None
             self.face.set_expression("neutral")
-        return self.face.render(now)
+        frame = self.face.render(now)
+        if self._notification_count and self._status in ("Ready", "Reset") and now >= self._reset_until:
+            from PIL import ImageDraw
+            ImageDraw.Draw(frame).ellipse((112, 8, 120, 16), fill=(255, 183, 65))
+        return frame
 
     async def finish_exit(self):
         from face import EXIT_DURATION
 
         self._neutral_at = None
+        self._notification_count = 0
         self.face.play_effect("exit")
         await asyncio.sleep(EXIT_DURATION)
         # Send the final black frame even if the animation loop missed it.
@@ -99,6 +111,20 @@ def parse_command(prompt):
     command, _, argument = prompt.partition(" ")
     command = command.lower()
     argument = argument.strip()
+    if command == "/remind":
+        spec, sep, message = argument.partition("|")
+        if not sep or not spec.strip() or not message.strip():
+            raise ValueError("Usage: /remind schedule | message")
+        return {"type": "reminder.create", "schedule": spec.strip(), "message": message.strip()}
+    if command in ("/reminders", "/notifications"):
+        if argument:
+            raise ValueError(f"Usage: {command}")
+        return {"type": "reminder.list" if command == "/reminders" else "reminder.inbox"}
+    if command in ("/cancel-reminder", "/ack"):
+        if not argument:
+            raise ValueError(f"Usage: {command} ID")
+        return {"type": "reminder.cancel" if command == "/cancel-reminder" else "reminder.ack",
+                "id": argument}
     if command == "/remember":
         key, separator, value = argument.partition("=")
         if not separator or not key.strip() or not value.strip():
@@ -239,6 +265,28 @@ def print_research_result(event):
             print(f"  Excerpt: {source['excerpt'][:220]}")
 
 
+def print_reminder_item(item, *, notification=False):
+    if notification:
+        count = item.get("occurrences", 1)
+        suffix = f" ({count} due occurrences)" if count > 1 else ""
+        print(f"\n[Reminder] {item['message']} — due {item['due']}{suffix}")
+        print(f"  /ack {item['id']}")
+    else:
+        repeat = f" | repeats: {item['rule']}" if item.get("rule") else ""
+        print(f"  {item['id']} | {item['due']} | {item['message']}{repeat}")
+
+
+def print_reminders(event):
+    notification = event["type"] == "reminder.inbox"
+    if event.get("cached"):
+        print("[Cached notifications; mainframe connection unavailable or refresh pending.]")
+    items = event.get("items", [])
+    if not items:
+        print("[No unread notifications.]" if notification else "[No scheduled reminders.]")
+    for item in items:
+        print_reminder_item(item, notification=notification)
+
+
 async def receive_turn(socket, screen, *, emit=None, local_output=True):
     """Receive a sequential turn; optionally relay events without logging content."""
     failed = False
@@ -280,6 +328,8 @@ async def receive_turn(socket, screen, *, emit=None, local_output=True):
                 screen.set_status("Replying")
                 if local_output:
                     print_research_result(event)
+            elif kind in ("reminder.list", "reminder.inbox") and local_output:
+                print_reminders(event)
             elif kind == "device.status" and local_output:
                 print(f"[Device: {'online' if event.get('connected') else 'offline'}; "
                       f"{'busy' if event.get('busy') else 'idle'}]")
@@ -334,6 +384,7 @@ class GatewayConnection:
 
     def __init__(self, url, key, screen, *, retry_initial=1, retry_max=30, background=False):
         self.background = background
+        self.reminders_supported = False
         self.url = url
         self.key = key
         self.screen = screen
@@ -345,6 +396,7 @@ class GatewayConnection:
         # An old connection must never overwrite a newly connected session.
         if self.socket is socket:
             self.socket = None
+            self.reminders_supported = False
             self.screen.set_status("Offline")
 
     async def maintain(self):
@@ -369,6 +421,7 @@ class GatewayConnection:
                             or initial.get("state") != "idle"):
                         raise ValueError("Unexpected handshake from Ripley gateway")
                     self.socket = socket
+                    self.reminders_supported = initial.get("reminders") == "inbox-v1"
                     self.screen.set_status("Ready")
                     if connected_once:
                         if initial.get("history") == "persistent":
@@ -430,7 +483,12 @@ def print_help():
                   "/researches           List pending research drafts\n"
                   "/approve-knowledge ID Approve a research draft\n"
                   "/reject-knowledge ID  Reject a research draft\n"
-                  "/reset                Clear chat (keep memory and knowledge)\n"
+                  "/remind schedule | message   Create a reminder\n"
+                  "/reminders            List active reminders\n"
+                  "/cancel-reminder ID   Cancel a future reminder\n"
+                  "/notifications        List unread notifications\n"
+                  "/ack ID               Acknowledge a notification\n"
+                  "/reset                Clear chat (keep memory, knowledge and reminders)\n"
                   "/exit                 Disconnect")
 
 

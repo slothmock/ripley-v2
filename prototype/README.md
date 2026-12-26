@@ -537,8 +537,79 @@ The existing local evidence assessment and explicit approval still apply.
 The actual natural-language tool answer is stored in ordinary conversation
 history (not promoted to approved memory or reviewed knowledge).
 Read-only lists display at most ten entries; use /memories or /knowledge
-for the full list. No new Pi code, dependencies, network ports, or
-database migration are needed.
+for the full list. The original tools require no new dependencies or ports.
+
+## Scheduled tasks and reminders
+
+The first scheduler supports **notification-only** tasks. It does not
+run arbitrary commands, research, or other tools at scheduled times.
+Clear requests are routed without Ollama, and only authenticated user
+requests can create schedules. The notification text is treated as
+literal data, never as instructions to the model.
+
+Try natural-language input:
+
+```text
+Remind me in 10 seconds to check the kettle
+Remind me tomorrow at 09:00 to check my calendar
+Remind me every day at 09:00 to check my calendar
+Remind me every monday at 09:00 to review my tasks
+Remind me every 2 hours to take a break
+Show me my reminders
+```
+
+Relative delays support seconds, minutes, hours and days. Repeating
+intervals have a minimum of one minute. Dates and daily/weekly times
+use the mainframe's configured local time zone and a 24-hour clock.
+Intervals use elapsed seconds; recurring calendar times follow local
+clock changes. Ambiguous/skipped local times are rejected for one-off
+schedules and skipped for recurring schedules. Unsupported phrases
+show guidance rather than creating a guessed reminder.
+
+| Command | Purpose |
+| --- | --- |
+| `/remind in 5 minutes \| check the kettle` | Schedule a one-off |
+| `/remind at 2027-01-05 09:00 \| check calendar` | Schedule a dated reminder |
+| `/remind every day at 09:00 \| check calendar` | Daily schedule |
+| `/reminders` | List active schedules and IDs |
+| `/cancel-reminder ID` | Stop future occurrences |
+| `/notifications` | Show unread notification IDs |
+| `/ack ID` | Acknowledge and remove one unread notification |
+
+The mainframe checks the schedule every second. Due occurrences move
+atomically into a durable SQLite inbox; one-offs leave the active
+schedule and repeats advance to their next occurrence. Repeated
+unacknowledged occurrences coalesce into one inbox entry with a count
+(calendar catch-up counts at most 400 occurrences per scheduler tick,
+then advances to the next future date). Cancelling a schedule leaves
+already-due notifications in the inbox. Acknowledging a notification
+does not cancel a repeat. Both lists survive reconnects, /reset and
+mainframe restarts. The existing database gains two tables automatically.
+The combined schedule/inbox capacity is bounded; acknowledge or cancel
+entries to free space.
+
+The Pi service polls the inbox about every two seconds **between turns**,
+using the existing authenticated WebSocket. It caches unread items
+in RAM and shows a small amber notification dot on the idle face.
+The testing console checks the local cache independently and prints new
+notifications, including while waiting for input; notifications arriving
+during a streamed response print after that turn. A closed console does
+not acknowledge anything. After reopening it, unread reminders are shown
+again. Offline cached items may be stale; the mainframe remains the
+source of truth. No reminder text is logged by the device service.
+The direct standalone client can use the slash commands manually but
+does not automatically poll notifications.
+
+If the mainframe is powered off, no notification can be delivered at
+that time; overdue reminders become available on its next startup.
+This is not a guaranteed real-time alarm. Long model turns or network
+outages can delay delivery. With no speakers, the dot and an open
+testing console are the only automatic notification outputs.
+
+Update both the mainframe and Pi to this version, restart the gateway,
+and restart the existing Pi service with
+`systemctl --user restart ripley-device.service`. No new dependencies,
+ports or systemd configuration are required.
 
 ## Protocol
 
@@ -547,7 +618,7 @@ Clients send JSON objects such as {"type":"chat","text":"Hello"} or
 {"type":"reset"}. The gateway streams state (idle/thinking), text.delta,
 text.done, and error events. The initial idle state advertises
 `"history":"persistent"`, `"memory":"explicit"`, `"knowledge":"user_reviewed"`
-and `"proposals":"explicit"`. Reset success includes
+`"proposals":"explicit"` and `"reminders":"inbox-v1"`. Reset success includes
 `"history_reset":true`. Approved memory commands are `memory.remember`
 (key, value), `memory.list`, and `memory.forget` (key). Successful operations
 return `memory.result` followed by idle; validation failures return error.
@@ -559,7 +630,12 @@ same command-result envelope and never enter inference. /research uses
 a separate public-query/evidence inference path; `research.result`
 returns a conversational answer, sources and an optional pending draft, and `research.list`,
 `research.approve`, `research.reject` manage drafts.
-GET /health checks the gateway process, not Ollama readiness.
+Reminder protocol operations are reminder.create (schedule, message),
+reminder.list, reminder.cancel (id), reminder.inbox and reminder.ack (id).
+List/inbox return events with items followed by idle; create/cancel/ack
+use text.delta/text.done/idle. There are no unsolicited WebSocket frames.
+The Pi inbox polling is enabled only if the initial gateway handshake
+advertises reminders. GET /health checks the gateway process, not Ollama readiness.
 
 ## Tests
 
