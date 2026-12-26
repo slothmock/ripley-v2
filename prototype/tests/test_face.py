@@ -1,7 +1,7 @@
 import random
 import unittest
 
-from face import BACKGROUND, EXPRESSIONS, Face, POSES
+from face import BACKGROUND, EXPRESSIONS, Face, POSES, RESET_DURATION, EXIT_DURATION
 
 
 class Clock:
@@ -61,6 +61,28 @@ class FaceTests(unittest.TestCase):
         self.assertLess(count(closed), count(before) / 4)
         self.assertEqual(before.tobytes(), opened.tobytes())
         self.assertGreater(self.face._blink_at, start + 0.25)
+
+    def test_reset_closes_and_reopens_without_extra_expression(self):
+        self.face.play_effect("reset")
+        before = self.face.render(0).crop((15, 45, 113, 95))
+        closed = self.face.render(0.3).crop((15, 45, 113, 95))
+        opened = self.face.render(RESET_DURATION).crop((15, 45, 113, 95))
+        def count(im):
+            return sum(n for n, color in im.getcolors(im.width * im.height)
+                       if color != BACKGROUND)
+        self.assertLess(count(closed), count(before) / 4)
+        self.assertEqual(before.tobytes(), opened.tobytes())
+        self.assertIsNone(self.face._effect)
+        self.assertEqual(self.face.expression, "neutral")
+
+    def test_exit_fades_all_pixels_to_black(self):
+        self.face.play_effect("exit")
+        start = self.face.render(0)
+        middle = self.face.render(0.9)
+        final = self.face.render(EXIT_DURATION)
+        self.assertGreater(sum(start.getpixel((0, 0))), sum(middle.getpixel((0, 0))))
+        self.assertEqual(final.getcolors(), [(128 * 160, (0, 0, 0))])
+        self.assertEqual(self.face.render(EXIT_DURATION + 10).tobytes(), final.tobytes())
 
     def test_gaze_moves_smoothly_and_stays_in_bounds(self):
         self.face._gaze_at = 1.0

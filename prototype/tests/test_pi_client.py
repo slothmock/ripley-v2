@@ -3,7 +3,7 @@ import io
 import json
 import unittest
 from contextlib import redirect_stdout
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from websockets.asyncio.server import serve
 
@@ -80,6 +80,41 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await receive_turn(Socket([{"type": "error", "message": "Invalid"}]), screen)
         await receive_turn(Socket([{"type": "state", "state": "idle"}]), screen)
         self.assertEqual(screen.states, ["Error", "Ready"])
+
+    async def test_reset_animation_only_on_ack(self):
+        screen = RecordingScreen()
+        with redirect_stdout(io.StringIO()):
+            await receive_turn(Socket([{"type": "state", "state": "idle", "history_reset": True}]), screen)
+            await receive_turn(Socket([{"type": "error", "message": "Reset failed"}]), screen)
+        self.assertEqual(screen.states, ["Reset", "Error"])
+
+    async def test_exit_sends_final_black_frame(self):
+        now = [0.0]
+        display = Mock()
+        screen = FaceScreen(display, clock=lambda: now[0])
+
+        async def advance(seconds):
+            now[0] += seconds
+
+        with patch("pi_client.asyncio.sleep", side_effect=advance):
+            await screen.finish_exit()
+        frame = display.image.call_args.args[0]
+        self.assertEqual(frame.getcolors(), [(128 * 160, (0, 0, 0))])
+
+    async def test_research_answer_appears_before_excerpts(self):
+        screen = RecordingScreen()
+        socket = Socket([
+            {"type": "state", "state": "thinking"},
+            {"type": "research.result", "query": "Question", "answer": "My answer [S1]",
+             "sources": [{"id": "S1", "title": "Title", "url": "https://example.com",
+                          "excerpt": "Evidence text"}], "draft": None},
+            {"type": "state", "state": "idle"},
+        ])
+        with redirect_stdout(io.StringIO()) as output:
+            await receive_turn(socket, screen)
+        text = output.getvalue()
+        self.assertLess(text.index("Ripley: My answer"), text.index("Evidence text"))
+        self.assertEqual(screen.states, ["Thinking", "Replying", "Ready"])
 
     async def test_live_websocket_session(self):
         messages = []
@@ -223,6 +258,14 @@ class StatusTests(unittest.TestCase):
         ):
             screen.set_status(state)
             self.assertEqual(screen.face.expression, expression)
+
+    def test_reset_effect_interrupts_on_new_state(self):
+        screen = FaceScreen(Mock())
+        screen.set_status("Reset")
+        self.assertEqual(screen.face._effect, "reset")
+        screen.set_status("Thinking")
+        self.assertIsNone(screen.face._effect)
+        self.assertEqual(screen.face.expression, "thinking")
 
     def test_reply_hold_and_interruption(self):
         now = [0.0]

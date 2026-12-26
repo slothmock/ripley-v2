@@ -15,6 +15,7 @@ from websockets.exceptions import InvalidURI, WebSocketException
 STATUSES = {
     "Connecting": "thinking",
     "Ready": "neutral",
+    "Reset": "neutral",
     "Thinking": "thinking",
     "Replying": "replying",
     "Offline": "error",
@@ -37,6 +38,14 @@ class FaceScreen:
 
     def set_status(self, status):
         expression = STATUSES[status]
+        if status == "Reset":
+            self._neutral_at = None
+            self.face.set_expression("neutral")
+            self.face.play_effect("reset")
+            self._status = status
+            return
+        if status != "Ready" or self._status != "Reset":
+            self.face.cancel_effect()
         # Give even a very fast streamed reply time to be visible.
         if status == "Ready" and self._status == "Replying":
             self._neutral_at = self.clock() + 0.6
@@ -51,6 +60,18 @@ class FaceScreen:
             self._neutral_at = None
             self.face.set_expression("neutral")
         return self.face.render(now)
+
+    async def finish_exit(self):
+        from face import EXIT_DURATION
+
+        self._neutral_at = None
+        self.face.play_effect("exit")
+        await asyncio.sleep(EXIT_DURATION)
+        # Send the final black frame even if the animation loop missed it.
+        try:
+            self.display.image(self.frame())
+        except Exception as exc:
+            print(f"\n[Display shutdown failed: {exc}]", flush=True)
 
     async def animate(self):
         # Separate task: blinking and gaze continue during inference and input.
@@ -194,7 +215,8 @@ def print_research_draft(draft):
     print(f"\n[Research candidate — not yet approved: {draft['key']}]")
     print(draft["statement"])
     for evidence in draft["evidence"]:
-        print(f"  {evidence['title']} | {evidence['url']}")
+        label = f"[{evidence['source_id']}] " if evidence.get("source_id") else ""
+        print(f"  {label}{evidence['title']} | {evidence['url']}")
         print(f"  Excerpt: {evidence['quote']}")
     print("Check that the excerpts and original pages support the claim.")
     print(f"  /approve-knowledge {draft['id']}   or   /reject-knowledge {draft['id']}")
@@ -202,12 +224,16 @@ def print_research_draft(draft):
 
 def print_research_result(event):
     print(f"\nResearch: {event['query']}")
+    answer = event.get("answer")
+    if answer:
+        print(f"Ripley: {answer}")
     if event.get("draft"):
         print_research_draft(event["draft"])
     else:
         print(f"[{event.get('reason', 'No evidence-backed candidate.')}]")
         for source in event.get("sources", []):
-            print(f"  {source['title']} | {source['url']}")
+            label = f"[{source['id']}] " if source.get("id") else ""
+            print(f"  {label}{source['title']} | {source['url']}")
             print(f"  Excerpt: {source['excerpt'][:220]}")
 
 
@@ -228,8 +254,9 @@ async def receive_turn(socket, screen):
                     thinking = True
                     screen.set_status("Thinking")
                 elif state == "idle":
-                    screen.set_status("Error" if failed else "Ready")
-                    if event.get("history_reset") is True:
+                    reset = event.get("history_reset") is True and not failed
+                    screen.set_status("Error" if failed else "Reset" if reset else "Ready")
+                    if reset:
                         print("[Saved conversation cleared.]", flush=True)
                     return
             elif kind == "text.delta":
@@ -344,6 +371,11 @@ class GatewayConnection:
                     await socket.wait_closed()
                     self.offline(socket)
                     print("\n[Mainframe connection lost.]", flush=True)
+            except asyncio.CancelledError:
+                # Intentional client shutdown is not a connection fault.
+                if self.socket is socket:
+                    self.socket = None
+                raise
             except InvalidURI:
                 # A malformed URL cannot be fixed by retrying.
                 raise
@@ -447,11 +479,16 @@ async def run_with_display(url, key, fps):
         animation = asyncio.create_task(screen.animate())
         try:
             await run(url, key, screen)
+        except asyncio.CancelledError:
+            await screen.finish_exit()
+            raise
         except Exception:
             screen.set_status("Offline")
             # Leave the failure expression visible before releasing GPIO.
             await asyncio.sleep(0.45)
             raise
+        else:
+            await screen.finish_exit()
         finally:
             animation.cancel()
             with suppress(asyncio.CancelledError):

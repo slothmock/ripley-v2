@@ -115,6 +115,25 @@ continues animating an error expression and reconnects automatically,
 including while the console is waiting for input. Once the gateway
 returns, the face returns to neutral.
 
+### Lifecycle animations
+
+A successful /reset acknowledgement triggers a brief eye closure, dim
+and reopening into neutral (0.85 seconds). A failed or offline reset
+does not play the animation. A new thinking/error state can interrupt it.
+
+On /exit, EOF or ordinary Ctrl+C, Ripley slowly closes her eyes and fades
+the entire frame to black (1.25 seconds) before releasing GPIO. This
+does not power off the Pi or physical backlight. Unexpected failures
+still show the error expression. Forced process termination cannot
+guarantee the shutdown animation.
+
+Test the animations without the mainframe (stop the normal client first):
+
+```bash
+.venv/bin/python face.py --effect reset
+.venv/bin/python face.py --effect exit
+```
+
 ### Automatic reconnection
 
 - The client can start while the mainframe is offline.
@@ -380,8 +399,14 @@ source URLs on the mainframe.
 | `/approve-knowledge ID` | Save the exact draft after reviewing its evidence |
 | `/reject-knowledge ID` | Discard the draft |
 
-A research candidate shows source titles, original URLs and checked
-excerpts. Inspect the original pages yourself before approval. No
+The skeptical model pass also produces a concise conversational answer
+with inline source IDs, displayed before the sources and candidate. Unknown
+citation IDs are rejected and a cautious fallback answer is used if the
+model response is invalid. With only one usable source or insufficient
+evidence, Ripley gives a qualified answer without creating a draft. The
+conversational summary is not the claim being approved. A research candidate
+shows source titles, original URLs and checked excerpts. Inspect the original
+pages yourself before approval. No
 research output is added to chat history, memory or knowledge
 automatically. Approval persists the exact user-reviewed claim and
 both evidence quotes with source URLs and retrieval timestamps, plus
@@ -415,7 +440,7 @@ Manage them via `memory.proposals`, `memory.approve` and `memory.reject`
 `knowledge.verify`, `knowledge.list`, and `knowledge.remove`. They use the
 same command-result envelope and never enter inference. /research uses
 a separate public-query/evidence inference path; `research.result`
-returns sources and a pending draft, and `research.list`,
+returns a conversational answer, sources and an optional pending draft, and `research.list`,
 `research.approve`, `research.reject` manage drafts.
 GET /health checks the gateway process, not Ollama readiness.
 

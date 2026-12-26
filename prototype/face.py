@@ -13,6 +13,8 @@ from PIL import Image, ImageDraw
 
 WIDTH, HEIGHT = 128, 160
 BACKGROUND = (8, 15, 21)
+RESET_DURATION = 0.85
+EXIT_DURATION = 1.25
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,8 @@ class Face:
         self._gaze_at = now + self.rng.uniform(1.5, 4.0)
         self._gaze_start = now
         self._gaze_from = self._gaze_to = (0.0, 0.0)
+        self._effect = None
+        self._effect_at = now
 
     def pose(self, now=None):
         now = self.clock() if now is None else now
@@ -89,6 +93,23 @@ class Face:
         self.expression = expression
         self._transition_at = now
         self._transition_duration = duration
+
+    def play_effect(self, effect):
+        """One-shot transition, independent of the four steady expressions."""
+        if effect not in ("reset", "exit"):
+            raise ValueError(f"Unknown face effect: {effect}")
+        now = self.clock()
+        self._effect = effect
+        self._effect_at = now
+        self._gaze_from = self._gaze(now)
+        self._gaze_to = (0.0, 0.0)
+        self._gaze_start = now
+        duration = RESET_DURATION if effect == "reset" else EXIT_DURATION
+        self._gaze_at = now + duration + self.rng.uniform(1.8, 4.5)
+        self._blink_at = now + duration + self.rng.uniform(2.5, 5.5)
+
+    def cancel_effect(self):
+        self._effect = None
 
     def _eyelid(self, now):
         elapsed = now - self._blink_at
@@ -120,14 +141,37 @@ class Face:
         pose = self.pose(now)
         lid = self._eyelid(now)
         gx, gy = self._gaze(now)
-        image = Image.new("RGB", (WIDTH, HEIGHT), BACKGROUND)
+        brightness = 1.0
+        mouth_scale = 1.0
+        background = BACKGROUND
+        elapsed = now - self._effect_at
+        if self._effect == "reset":
+            if elapsed >= RESET_DURATION:
+                self._effect = None
+            else:
+                # Close, briefly hold, reopen into the neutral expression.
+                lid = (1 - smooth(elapsed / 0.22) if elapsed < 0.22 else
+                       0.0 if elapsed < 0.43 else
+                       smooth((elapsed - 0.43) / (RESET_DURATION - 0.43)))
+                brightness = 0.45 + 0.55 * lid
+                mouth_scale = 0.4 + 0.6 * lid
+        elif self._effect == "exit":
+            # Slow eye closure followed by a full-screen fade to black.
+            if elapsed >= EXIT_DURATION:
+                return Image.new("RGB", (WIDTH, HEIGHT), (0, 0, 0))
+            lid = 1 - smooth(elapsed / 0.65)
+            brightness = 1 - smooth((elapsed - 0.5) / (EXIT_DURATION - 0.5))
+            mouth_scale = 0.35 + 0.65 * lid
+            background = tuple(round(channel * brightness) for channel in BACKGROUND)
+        color = tuple(round(channel * brightness) for channel in pose.color)
+        image = Image.new("RGB", (WIDTH, HEIGHT), background)
         draw = ImageDraw.Draw(image)
         for x, eye in ((35, pose.left), (93, pose.right)):
             w, h, y, angle, curve = eye
             _shape(draw, x + gx, 70 + y + gy, w, max(2, h * lid),
-                   angle, curve * lid, pose.color)
+                   angle, curve * lid, color)
         w, h, curve = pose.mouth
-        _shape(draw, 64, 108, w, h, 0, curve, pose.color)
+        _shape(draw, 64, 108, w * mouth_scale, max(1, h * mouth_scale), 0, curve * mouth_scale, color)
         return image
 
 
@@ -163,9 +207,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expression", choices=EXPRESSIONS, default="neutral")
     parser.add_argument("--demo", action="store_true", help="Cycle through every expression")
+    parser.add_argument("--effect", choices=("reset", "exit"), help="Play a one-shot lifecycle animation")
     parser.add_argument("--fps", type=int, choices=range(5, 31), default=15, metavar="5-30")
     parser.add_argument("--preview", type=Path, help="Save a contact sheet without GPIO")
     args = parser.parse_args()
+    if args.effect and (args.demo or args.preview):
+        parser.error("--effect cannot be combined with --demo or --preview")
     if args.preview:
         sheet = Image.new("RGB", (WIDTH * 2, HEIGHT * 2), BACKGROUND)
         for i, expression in enumerate(EXPRESSIONS):
@@ -180,6 +227,10 @@ def main():
     next_expression = time.monotonic() + 4
     try:
         with TFTDisplay() as display:
+            effect_end = None
+            if args.effect:
+                face.play_effect(args.effect)
+                effect_end = time.monotonic() + (RESET_DURATION if args.effect == "reset" else EXIT_DURATION)
             while True:
                 start = time.monotonic()
                 if args.demo and start >= next_expression:
@@ -188,6 +239,8 @@ def main():
                     next_expression = start + 4
                     print(EXPRESSIONS[index], flush=True)
                 display.image(face.render(start))
+                if effect_end is not None and start >= effect_end:
+                    break
                 time.sleep(max(0, 1 / args.fps - (time.monotonic() - start)))
     except KeyboardInterrupt:
         print("\nRipley face stopped.")

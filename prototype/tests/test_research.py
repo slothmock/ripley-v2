@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from core.knowledge import SQLiteKnowledge
 from core.history import SQLiteHistory
 from core.research import (
-    TavilySearch, Source, ResearchError, PendingResearch, analyze, validate_candidate,
+    TavilySearch, Source, ResearchError, PendingResearch, analyze, validate_candidate, checked_answer,
 )
 from pi_client import parse_command
 
@@ -41,7 +41,7 @@ class ResearchBrain:
         if len(self.calls) % 2:
             yield json.dumps(CLAIM)
         else:
-            yield json.dumps({"verdict": self.verdict})
+            yield json.dumps({"verdict": self.verdict, "answer": "The excerpts indicate five units [S1] [S2]."})
 
 
 class FakeSearch:
@@ -84,9 +84,28 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_second_pass_can_reject(self):
         brain = ResearchBrain(verdict="insufficient")
-        self.assertIsNone(await analyze("device capacity", SOURCES, brain))
+        result = await analyze("device capacity", SOURCES, brain)
+        self.assertIsNone(result.candidate)
+        self.assertIn("couldn't confirm", result.answer)
         self.assertEqual(len(brain.calls), 2)
         self.assertEqual(brain.calls[0][1], "json")
+
+
+    async def test_single_source_returns_qualified_answer(self):
+        class SingleSourceBrain:
+            async def stream(self, messages, *, response_format=None):
+                yield json.dumps({"verdict": "insufficient", "answer": "The manual says five units [S1]."})
+        result = await analyze("device capacity", SOURCES[:1], SingleSourceBrain())
+        self.assertIsNone(result.candidate)
+        self.assertIn("couldn't confirm", result.answer)
+        self.assertIn("five units [S1]", result.answer)
+
+    async def test_no_sources_returns_clear_answer_without_inference(self):
+        brain = ResearchBrain()
+        result = await analyze("device capacity", [], brain)
+        self.assertIsNone(result.candidate)
+        self.assertIn("couldn't retrieve", result.answer)
+        self.assertEqual(brain.calls, [])
 
 
 class EvidenceTests(unittest.TestCase):
@@ -103,6 +122,13 @@ class EvidenceTests(unittest.TestCase):
             self.assertIsNone(validate_candidate(data, SOURCES))
         copy = Source("S2", "https://sub.example.com/spec", "Copy", "sub.example.com", Q2, "now")
         self.assertIsNone(validate_candidate(CLAIM, [SOURCES[0], copy]))
+
+    def test_invalid_citation_in_conversational_answer_rejected(self):
+        self.assertIsNone(checked_answer({"answer": "Five [S1] [S99]"}, SOURCES, None))
+        candidate = validate_candidate(CLAIM, SOURCES)
+        self.assertIsNone(checked_answer({"answer": "Five [S1]"}, SOURCES, candidate))
+        self.assertEqual(checked_answer({"answer": "Five units [S1] [S2]."}, SOURCES, candidate),
+                         "Five units [S1] [S2].")
 
     def test_pending_expiry_and_no_overwrite(self):
         clock = [0]
@@ -151,6 +177,7 @@ class GatewayResearchTests(unittest.TestCase):
                     self.assertEqual(ws.receive_json()["state"], "thinking")
                     report = ws.receive_json()
                     self.assertEqual(report["type"], "research.result")
+                    self.assertIn("five units [S1] [S2]", report["answer"])
                     self.assertEqual(ws.receive_json()["state"], "idle")
                     self.assertEqual(search.queries, ["device capacity"])
                     self.assertNotIn("Private", json.dumps(brain.calls))

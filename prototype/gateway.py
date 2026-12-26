@@ -162,11 +162,13 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                         except ValueError as exc:
                             raise ValueError("Enter a public research query of 1–400 UTF-8 bytes.") from exc
                         sources = await api.state.search_provider.search(query)
-                        candidate = await conversation.assess_research(query, sources)
+                        assessment = await conversation.assess_research(query, sources)
+                        candidate = assessment.candidate
                         draft = api.state.research.add(candidate) if candidate else None
                         await websocket.send_json({
                             "type": "research.result",
                             "query": query,
+                            "answer": assessment.answer,
                             "sources": [asdict(source) for source in sources],
                             "draft": draft_payload(draft) if draft else None,
                             "reason": None if draft else (
