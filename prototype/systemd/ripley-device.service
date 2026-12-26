@@ -1,0 +1,17 @@
+[Unit]
+Description=Ripley Pi device service
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/ripley/device.env
+WorkingDirectory=%h/ripley-v2/prototype
+ExecStart=%h/ripley-v2/prototype/.venv/bin/python -u %h/ripley-v2/prototype/device_service.py
+RuntimeDirectory=ripley
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

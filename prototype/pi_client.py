@@ -73,7 +73,7 @@ class FaceScreen:
         except Exception as exc:
             print(f"\n[Display shutdown failed: {exc}]", flush=True)
 
-    async def animate(self):
+    async def animate(self, *, raise_on_error=False):
         # Separate task: blinking and gaze continue during inference and input.
         try:
             while True:
@@ -83,6 +83,8 @@ class FaceScreen:
         except Exception as exc:
             # A display fault should not stop text chat.
             print(f"\n[Display stopped: {exc}]", flush=True)
+            if raise_on_error:
+                raise
 
 
 class TerminalOnly:
@@ -237,8 +239,8 @@ def print_research_result(event):
             print(f"  Excerpt: {source['excerpt'][:220]}")
 
 
-async def receive_turn(socket, screen):
-    """Receive a sequential turn until the gateway is idle."""
+async def receive_turn(socket, screen, *, emit=None, local_output=True):
+    """Receive a sequential turn; optionally relay events without logging content."""
     failed = False
     printed = False
     thinking = False
@@ -248,6 +250,7 @@ async def receive_turn(socket, screen):
             if not isinstance(event, dict):
                 raise ValueError("Expected a JSON object from the gateway")
             kind = event.get("type")
+            done = False
             if kind == "state":
                 state = event.get("state")
                 if state == "thinking":
@@ -256,39 +259,46 @@ async def receive_turn(socket, screen):
                 elif state == "idle":
                     reset = event.get("history_reset") is True and not failed
                     screen.set_status("Error" if failed else "Reset" if reset else "Ready")
-                    if reset:
+                    if reset and local_output:
                         print("[Saved conversation cleared.]", flush=True)
-                    return
+                    done = True
             elif kind == "text.delta":
                 chunk = event.get("text", "")
                 if chunk:
                     if not printed:
                         screen.set_status("Replying")
-                        print("Ripley: ", end="", flush=True)
+                        if local_output:
+                            print("Ripley: ", end="", flush=True)
                         printed = True
-                    print(chunk, end="", flush=True)
-            elif kind == "memory.result":
+                    if local_output:
+                        print(chunk, end="", flush=True)
+            elif kind == "memory.result" and local_output:
                 print_memory_result(event)
-            elif kind == "memory.proposal":
+            elif kind == "memory.proposal" and local_output:
                 print_proposal(event)
             elif kind == "research.result":
                 screen.set_status("Replying")
-                print_research_result(event)
-            elif kind == "text.done":
-                # Wait for idle; completion alone doesn't end the gateway turn.
-                continue
+                if local_output:
+                    print_research_result(event)
+            elif kind == "device.status" and local_output:
+                print(f"[Device: {'online' if event.get('connected') else 'offline'}; "
+                      f"{'busy' if event.get('busy') else 'idle'}]")
             elif kind == "error":
-                if printed:
+                if printed and local_output:
                     print()
-                    printed = False
+                printed = False
                 failed = True
-                print(f"[Error] {event.get('message', 'Request failed')}")
+                if local_output:
+                    print(f"[Error] {event.get('message', 'Request failed')}")
                 screen.set_status("Error")
                 # Validation errors have no trailing idle event.
-                if not thinking:
-                    return
+                done = not thinking
+            if emit is not None:
+                await emit(event)
+            if done:
+                return
     finally:
-        if printed:
+        if printed and local_output:
             print()
 
 
@@ -322,7 +332,8 @@ async def read_prompt():
 class GatewayConnection:
     """Own transport lifetime independently of console input and animation."""
 
-    def __init__(self, url, key, screen, *, retry_initial=1, retry_max=30):
+    def __init__(self, url, key, screen, *, retry_initial=1, retry_max=30, background=False):
+        self.background = background
         self.url = url
         self.key = key
         self.screen = screen
@@ -365,7 +376,8 @@ class GatewayConnection:
                         else:
                             print("\n[Ripley reconnected. Starting a new conversation.]", flush=True)
                     else:
-                        print("\nRipley connected. Use /help for commands.", flush=True)
+                        print("\nRipley connected." if self.background else
+                              "\nRipley connected. Use /help for commands.", flush=True)
                     connected_once = True
                     delay = self.retry_initial
                     await socket.wait_closed()
@@ -386,7 +398,8 @@ class GatewayConnection:
                     self.offline(socket)
 
             self.screen.set_status("Offline")
-            print(f"[Reconnecting in {delay:g}s. /exit to quit.]", flush=True)
+            suffix = "" if self.background else " /exit to quit."
+            print(f"[Reconnecting in {delay:g}s.{suffix}]", flush=True)
             await asyncio.sleep(delay)
             delay = min(delay * 2, self.retry_max)
 
@@ -403,18 +416,8 @@ class SessionScreen:
             self.connection.screen.set_status(status)
 
 
-async def console_loop(connection, prompt_reader=read_prompt):
-    while True:
-        try:
-            prompt = (await prompt_reader()).strip()
-        except EOFError:
-            return
-        if not prompt:
-            continue
-        if prompt.lower() == "/exit":
-            return
-        if prompt.lower() == "/help":
-            print("/remember key = value   Approve or replace a memory\n"
+def print_help():
+    print("/remember key = value   Approve or replace a memory\n"
                   "/memories             List approved memories\n"
                   "/forget key           Remove an approved memory\n"
                   "/proposals            List pending memory requests\n"
@@ -429,6 +432,20 @@ async def console_loop(connection, prompt_reader=read_prompt):
                   "/reject-knowledge ID  Reject a research draft\n"
                   "/reset                Clear chat (keep memory and knowledge)\n"
                   "/exit                 Disconnect")
+
+
+async def console_loop(connection, prompt_reader=read_prompt):
+    while True:
+        try:
+            prompt = (await prompt_reader()).strip()
+        except EOFError:
+            return
+        if not prompt:
+            continue
+        if prompt.lower() == "/exit":
+            return
+        if prompt.lower() == "/help":
+            print_help()
             continue
         socket = connection.socket
         if socket is None:

@@ -7,7 +7,9 @@ does not replace the existing Ripley v2 backend or its API.
 
 The Windows mainframe runs the Ollama model, personality, conversation state
 and FastAPI WebSocket gateway. The Pi Zero 2 W sends typed input (currently
-over an SSH terminal), receives streamed text in the console. The same Pi client animates Ripley's face on the 128×160 SPI TFT. No inference runs on the Pi.
+over an SSH terminal) through a local testing console. A background device
+service owns the persistent gateway connection and animates Ripley's face on
+the 128×160 SPI TFT, independently of the console. No inference runs on the Pi.
 
 ## Windows mainframe
 
@@ -74,6 +76,8 @@ adjust if the actual controller differs.
 Retain the working power, ground and backlight wiring. If CS was moved to
 BCM16 instead of physical pin 16, change board.D23 to board.D16 in tft.py.
 
+### Run the device service manually
+
 Configure the endpoint and key (substitute the mainframe LAN address):
 
 ```bash
@@ -81,23 +85,89 @@ export RIPLEY_GATEWAY_URL=ws://192.168.1.100:8000/ws
 read -rsp "Ripley device key: " RIPLEY_DEVICE_KEY
 echo
 export RIPLEY_DEVICE_KEY
-.venv/bin/python pi_client.py --no-display
+.venv/bin/python device_service.py
 ```
 
-Once networking works, launch the normal client to animate the face while all chat stays in the console:
+Use `--no-display` for a network-only test. In a second SSH terminal, from
+the prototype directory under the same Linux user:
 
 ```bash
-.venv/bin/python pi_client.py
+.venv/bin/python console_client.py
 ```
 
-Type a message, /help for available commands, /reset to delete the saved
-conversation (but keep approved memory and reviewed knowledge), or /exit to disconnect.
-This interactive version is not suitable for cron: it needs terminal stdin.
-Automatic startup, microphone input and speakers are later work.
+Type a message as before. /help lists commands, /status reports whether
+the service is connected and busy, and /reset clears saved conversation
+history (not approved memory or reviewed knowledge). /exit or Ctrl+C
+closes **only the console**; Ripley keeps animating and reconnecting.
+Ctrl+C in the service terminal stops the device and plays the exit effect.
+
+The service uses a private UNIX socket at
+`$XDG_RUNTIME_DIR/ripley/device.sock` (normally `/run/user/<uid>/ripley/device.sock`).
+No new network ports or dependencies are required. The console does not
+need the mainframe key. Only one turn can run at a time; other requests
+receive a busy response. Closing a console during a reply does not cancel
+or replay the turn. The service drains it to completion without logging
+the conversation. For isolated tests, both programs accept the same
+`--socket /path/to/private-directory/device.sock` override.
+
+### Start automatically at boot
+
+Stop the manual device service and remove any previous display/client
+cron entry using `crontab -e`. Do not run the service and the direct
+client or calibration tools together. Use the normal Pi account that
+already has access to SPI and GPIO, not root.
+
+The supplied systemd **user** unit assumes the repository is cloned in
+`~/ripley-v2` and the virtual environment is in `prototype/.venv`.
+If your clone is elsewhere, edit WorkingDirectory and ExecStart in
+the installed unit accordingly.
+
+From the prototype directory:
+
+```bash
+umask 077
+mkdir -p ~/.config/ripley ~/.config/systemd/user
+nano ~/.config/ripley/device.env
+```
+
+Populate the file with your existing connection details:
+
+```ini
+RIPLEY_GATEWAY_URL=ws://192.168.1.100:8000/ws
+RIPLEY_DEVICE_KEY=replace-with-your-existing-device-key
+```
+
+Optional TFT environment overrides can also go in this file. Keep the
+file private and out of Git. Then install and enable the service:
+
+```bash
+chmod 600 ~/.config/ripley/device.env
+cp systemd/ripley-device.service ~/.config/systemd/user/
+sudo loginctl enable-linger "$(whoami)"
+systemctl --user daemon-reload
+systemctl --user enable --now ripley-device.service
+systemctl --user status ripley-device.service
+```
+
+Lingering lets the user service start at boot and remain running after
+logout. The service restarts after process failures and reconnects
+automatically after mainframe or network outages. Useful commands:
+
+```bash
+journalctl --user -u ripley-device.service -f
+systemctl --user restart ripley-device.service
+systemctl --user stop ripley-device.service
+.venv/bin/python console_client.py --command /status
+```
+
+The original `pi_client.py` remains available for direct, foreground
+testing with its terminal and display combined. Stop the background
+service first. Microphone and speaker support will attach to the
+background service in a later iteration.
 
 ## Ripley's face
 
-The normal client maps the existing gateway protocol to four expressions:
+The device service and standalone client map the existing gateway protocol to four expressions:
 
 | Client state | Expression |
 | --- | --- |
@@ -121,13 +191,14 @@ A successful /reset acknowledgement triggers a brief eye closure, dim
 and reopening into neutral (0.85 seconds). A failed or offline reset
 does not play the animation. A new thinking/error state can interrupt it.
 
-On /exit, EOF or ordinary Ctrl+C, Ripley slowly closes her eyes and fades
+When the device service is stopped (SIGTERM or Ctrl+C), or the standalone
+client exits, Ripley slowly closes her eyes and fades
 the entire frame to black (1.25 seconds) before releasing GPIO. This
 does not power off the Pi or physical backlight. Unexpected failures
 still show the error expression. Forced process termination cannot
 guarantee the shutdown animation.
 
-Test the animations without the mainframe (stop the normal client first):
+Test the animations without the mainframe (stop the service or standalone client first):
 
 ```bash
 .venv/bin/python face.py --effect reset
@@ -146,14 +217,14 @@ Test the animations without the mainframe (stop the normal client first):
   not replayed automatically.
 - Reconnection uses the same saved mainframe conversation, even after
   restarting the gateway. Older gateway versions still use temporary history.
-- /exit still works when offline, and Ctrl+C stops the client.
+- /exit closes the testing console even when offline. Stop the service to shut down the device.
 
 To test on the physical Pi, leave the client running and stop the gateway
 on the mainframe. Watch for the error expression and retry notices, then
 restart the gateway with the same LAN address, port and device key.
 The Pi should reconnect and return to neutral without user input.
 
-For a standalone hardware demo (stop the normal client first):
+For a standalone hardware demo (stop the service or standalone client first):
 
 ```bash
 .venv/bin/python face.py --demo
@@ -185,7 +256,7 @@ RIPLEY_TFT_X_OFFSET=0 RIPLEY_TFT_Y_OFFSET=0 .venv/bin/python tft.py
 ```
 
 Use `RIPLEY_TFT_BGR=0` to disable the colour-order correction if needed.
-The same environment variables apply to `face.py`, `pi_client.py` and `display_test.py`.
+The same environment variables apply to `face.py`, `device_service.py`, `pi_client.py` and `display_test.py`.
 
 Both face programs target 15 FPS; use `--fps 10` if the Pi struggles.
 To render a PNG contact sheet without claiming GPIO:
@@ -197,7 +268,7 @@ To render a PNG contact sheet without claiming GPIO:
 The contact sheet order is neutral, thinking, replying, error (left to
 right, top to bottom). Only one process can own the TFT at a time: do not
 run the demo, calibration utility or an old display cron job alongside
-the normal client. AI-controlled emotion and voice animation are later work.
+the device service or standalone client. AI-controlled emotion and voice animation are later work.
 
 ## Persistent conversation
 
