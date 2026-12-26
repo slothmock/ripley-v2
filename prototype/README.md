@@ -332,6 +332,72 @@ automatically check source accuracy, expiry or conflicting claims.
 Knowledge survives reboot, /reset and /forget; /unverify removes only
 the selected record (not historical mentions or backups).
 
+## Public research and evidence review
+
+Research is opt-in. Configure a Tavily Search API key on the Windows
+mainframe in the same PowerShell session that starts the gateway:
+
+```powershell
+$env:RIPLEY_TAVILY_API_KEY = "your-tavily-api-key"
+```
+
+Keep the key private and never commit it. Search uses the external
+Tavily API and may consume provider credits. The answer and evidence
+review run locally on Ollama. No extra Python package is required.
+Without a key, normal chat and memory still work; research returns a
+clear error.
+
+From the Pi console:
+
+```text
+/research How much RAM does the Raspberry Pi Zero 2 W have?
+```
+
+Only the explicit public query is sent to the provider, not the chat
+transcript, personality, approved memories or reviewed knowledge.
+Do not include personal or secret data in the query. Ordinary chat
+does not automatically trigger external searches: Ripley may suggest
+using /research, and you choose the public query.
+
+The provider returns extracted text from search results (not its own
+generated answer). The gateway selects bounded raw-text excerpts from
+up to four different approximate domain groups, then uses two sequential
+local model passes: a claim/exact-quotation proposal and a skeptical
+review of the claim against the provided sources. Code checks that two
+quotes are exact normalized substrings of different source excerpts,
+rejects duplicate quotations and unknown source IDs, and requires the
+second pass to report support. It does not independently establish
+publisher independence, source authenticity, publication date, or
+semantic truth. A second pass of the same model can still be wrong.
+Insufficient/conflicting evidence or model formatting failures yield
+no approvable draft. There is no crawler or direct fetch of arbitrary
+source URLs on the mainframe.
+
+| Command | Purpose |
+| --- | --- |
+| `/research public question` | Search and locally evaluate evidence |
+| `/researches` | Inspect pending evidence-backed drafts |
+| `/approve-knowledge ID` | Save the exact draft after reviewing its evidence |
+| `/reject-knowledge ID` | Discard the draft |
+
+A research candidate shows source titles, original URLs and checked
+excerpts. Inspect the original pages yourself before approval. No
+research output is added to chat history, memory or knowledge
+automatically. Approval persists the exact user-reviewed claim and
+both evidence quotes with source URLs and retrieval timestamps, plus
+a review timestamp and research origin, in the existing knowledge
+table. Existing databases migrate automatically. The first reference
+appears in the normal knowledge context; /knowledge lists both
+evidence records for inspection. A pending draft cannot overwrite
+an existing knowledge key. Drafts are single-use, limited to ten,
+expire after fifteen minutes and are lost on mainframe restart or
+/reset; rejected drafts never become knowledge.
+
+This is a source-grounded research workflow, not a guarantee of truth.
+The search provider may extract incomplete or outdated pages; the
+model may misinterpret even exact quotes. Human approval remains
+required. No live provider calls are required for the automated tests.
+
 ## Protocol
 
 Authenticated WebSocket at /ws. Authorization: Bearer device key.
@@ -347,7 +413,10 @@ Optional suggestions arrive as `memory.proposal` events after text.done.
 Manage them via `memory.proposals`, `memory.approve` and `memory.reject`
 (ID required for approve/reject). Knowledge commands are
 `knowledge.verify`, `knowledge.list`, and `knowledge.remove`. They use the
-same command-result envelope and never enter inference.
+same command-result envelope and never enter inference. /research uses
+a separate public-query/evidence inference path; `research.result`
+returns sources and a pending draft, and `research.list`,
+`research.approve`, `research.reject` manage drafts.
 GET /health checks the gateway process, not Ollama readiness.
 
 ## Tests

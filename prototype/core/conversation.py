@@ -13,6 +13,7 @@ from core.history import History, MemoryHistory, Turn
 from core.memory import ApprovedMemory, rank_memories
 from core.knowledge import Knowledge
 from core.proposals import ProposalStream
+from core.research import analyze
 from core.personality import load_personality
 
 # Deliberately conservative estimate, not a model-specific tokenizer.
@@ -63,6 +64,8 @@ def build_context(personality: str, turns: list[Turn], prompt: str,
         entry = {"key": record.key, "statement": record.statement,
                  "reference": record.reference, "reviewed_at": record.reviewed_at,
                  "source": "user_reviewed_not_independently_verified"}
+        if record.origin == "research":
+            entry["origin"] = "research_with_user_approval"
         candidate = envelope(selected_memories, [*selected_knowledge, entry])
         if message_cost(candidate) - message_cost(prompt) <= min(allowance, MAX_KNOWLEDGE_CONTEXT):
             selected_knowledge.append(entry)
@@ -114,6 +117,12 @@ class Conversation:
         """Delete the current transcript; keep the personality."""
         async with self._lock:
             self.history.clear()
+
+    async def assess_research(self, query, sources):
+        # Serialize local model work with normal chat, but never include
+        # conversation history, SOUL or memory in this evidence-only prompt.
+        async with self._lock:
+            return await analyze(query, sources, self.brain)
 
     async def reply(self, prompt: str, *, on_proposal=None) -> AsyncIterator[str]:
         """Stream a response, persist its completed pair before acknowledging done."""

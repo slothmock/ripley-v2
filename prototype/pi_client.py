@@ -112,6 +112,19 @@ def parse_command(prompt):
         if not argument:
             raise ValueError("Usage: /unverify key")
         return {"type": "knowledge.remove", "key": argument}
+    if command == "/research":
+        if not argument:
+            raise ValueError("Usage: /research public question")
+        return {"type": "research", "query": argument}
+    if command == "/researches":
+        if argument:
+            raise ValueError("Usage: /researches")
+        return {"type": "research.list"}
+    if command in ("/approve-knowledge", "/reject-knowledge"):
+        if not argument:
+            raise ValueError(f"Usage: {command} research_id")
+        return {"type": "research.approve" if command == "/approve-knowledge" else "research.reject",
+                "id": argument}
     if command == "/reset" and not argument:
         return {"type": "reset"}
     return {"type": "chat", "text": prompt}
@@ -148,14 +161,26 @@ def print_memory_result(event):
         item = event["item"]
         print(f"[Saved user-reviewed knowledge: {item['key']} = {item['statement']}]")
         print(f"  Source reference: {item['reference']}")
+        for evidence in item.get("evidence", []):
+            print(f"  {evidence['url']} — {evidence['quote']}")
     elif action == "knowledge.list":
         items = event.get("items", [])
         if not items:
             print("[No reviewed knowledge.]")
         for item in items:
             print(f"  {item['key']} = {item['statement']} | {item['reference']} ({item['reviewed_at']})")
+            for evidence in item.get("evidence", []):
+                print(f"    {evidence['url']} — {evidence['quote']}")
     elif action == "knowledge.remove":
         print(f"[{'Removed' if event.get('removed') else 'Not found:'} reviewed knowledge: {event['key']}]")
+    elif action == "research.list":
+        items = event.get("items", [])
+        if not items:
+            print("[No pending research drafts.]")
+        for item in items:
+            print_research_draft(item)
+    elif action == "research.rejected":
+        print(f"[Rejected research draft: {event['id']}]")
     else:
         raise ValueError("Unexpected memory result")
 
@@ -163,6 +188,27 @@ def print_memory_result(event):
 def print_proposal(item):
     print(f"\n[Ripley requests permission to remember: {item['key']} = {item['value']}]")
     print(f"  /approve {item['id']}   or   /reject {item['id']}")
+
+
+def print_research_draft(draft):
+    print(f"\n[Research candidate — not yet approved: {draft['key']}]")
+    print(draft["statement"])
+    for evidence in draft["evidence"]:
+        print(f"  {evidence['title']} | {evidence['url']}")
+        print(f"  Excerpt: {evidence['quote']}")
+    print("Check that the excerpts and original pages support the claim.")
+    print(f"  /approve-knowledge {draft['id']}   or   /reject-knowledge {draft['id']}")
+
+
+def print_research_result(event):
+    print(f"\nResearch: {event['query']}")
+    if event.get("draft"):
+        print_research_draft(event["draft"])
+    else:
+        print(f"[{event.get('reason', 'No evidence-backed candidate.')}]")
+        for source in event.get("sources", []):
+            print(f"  {source['title']} | {source['url']}")
+            print(f"  Excerpt: {source['excerpt'][:220]}")
 
 
 async def receive_turn(socket, screen):
@@ -198,6 +244,9 @@ async def receive_turn(socket, screen):
                 print_memory_result(event)
             elif kind == "memory.proposal":
                 print_proposal(event)
+            elif kind == "research.result":
+                screen.set_status("Replying")
+                print_research_result(event)
             elif kind == "text.done":
                 # Wait for idle; completion alone doesn't end the gateway turn.
                 continue
@@ -342,6 +391,10 @@ async def console_loop(connection, prompt_reader=read_prompt):
                   "/verify key = statement | reference   Add user-reviewed knowledge\n"
                   "/knowledge            List reviewed knowledge\n"
                   "/unverify key         Remove reviewed knowledge\n"
+                  "/research question    Search public web sources and check evidence\n"
+                  "/researches           List pending research drafts\n"
+                  "/approve-knowledge ID Approve a research draft\n"
+                  "/reject-knowledge ID  Reject a research draft\n"
                   "/reset                Clear chat (keep memory and knowledge)\n"
                   "/exit                 Disconnect")
             continue

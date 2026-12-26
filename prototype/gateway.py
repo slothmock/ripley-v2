@@ -13,9 +13,10 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from core.conversation import ContextBudgetError, Conversation
 from core.history import SQLiteHistory
-from core.memory import SQLiteMemory, normalize_key
+from core.memory import SQLiteMemory, normalize_key, validate_value
 from core.knowledge import SQLiteKnowledge
 from core.proposals import PendingProposals
+from core.research import TavilySearch, ResearchError, PendingResearch, draft_payload
 
 
 logger = logging.getLogger(__name__)
@@ -23,7 +24,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_HISTORY = ROOT / "data" / "history.sqlite3"
 
 
-def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=None):
+def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=None, search_provider=None):
     if not device_key:
         raise RuntimeError("Set RIPLEY_DEVICE_KEY before starting the gateway.")
 
@@ -35,6 +36,10 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
         api.state.memory = SQLiteMemory(history_path)
         api.state.knowledge = SQLiteKnowledge(history_path)
         api.state.proposals = PendingProposals()
+        api.state.research = PendingResearch()
+        api.state.search_provider = search_provider if search_provider is not None else TavilySearch(
+            os.getenv("RIPLEY_TAVILY_API_KEY", "").strip()
+        )
         api.state.conversation = Conversation(
             brain=brain, history=history, memory_reader=api.state.memory.list,
             knowledge_reader=api.state.knowledge.list,
@@ -86,7 +91,8 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                 # branch. Chat and streamed model output cannot write here.
                 if kind in ("memory.remember", "memory.list", "memory.forget",
                             "memory.approve", "memory.reject", "memory.proposals",
-                            "knowledge.verify", "knowledge.list", "knowledge.remove"):
+                            "knowledge.verify", "knowledge.list", "knowledge.remove",
+                            "research.list", "research.approve", "research.reject"):
                     try:
                         if kind == "memory.remember":
                             memory, replaced = api.state.memory.remember(
@@ -123,10 +129,20 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                             result = {"action": "knowledge.list", "items": [
                                 asdict(item) for item in api.state.knowledge.list()
                             ]}
-                        else:
+                        elif kind == "knowledge.remove":
                             key = normalize_key(message.get("key"))
                             result = {"action": "knowledge.remove", "key": key,
                                       "removed": api.state.knowledge.remove(key)}
+                        elif kind == "research.list":
+                            result = {"action": "research.list", "items": [
+                                draft_payload(item) for item in api.state.research.list()
+                            ]}
+                        elif kind == "research.approve":
+                            record = api.state.research.approve(message.get("id"), api.state.knowledge)
+                            result = {"action": "knowledge.verify", "item": asdict(record), "replaced": False}
+                        else:
+                            api.state.research.reject(message.get("id"))
+                            result = {"action": "research.rejected", "id": message.get("id")}
                         await websocket.send_json({"type": "memory.result", **result})
                         await websocket.send_json({"type": "state", "state": "idle"})
                     except ValueError as exc:
@@ -136,6 +152,38 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                         await websocket.send_json({
                             "type": "error", "message": "Memory or knowledge operation failed.",
                         })
+                    continue
+
+                if kind == "research":
+                    await websocket.send_json({"type": "state", "state": "thinking"})
+                    try:
+                        try:
+                            query = validate_value(message.get("query"))
+                        except ValueError as exc:
+                            raise ValueError("Enter a public research query of 1–400 UTF-8 bytes.") from exc
+                        sources = await api.state.search_provider.search(query)
+                        candidate = await conversation.assess_research(query, sources)
+                        draft = api.state.research.add(candidate) if candidate else None
+                        await websocket.send_json({
+                            "type": "research.result",
+                            "query": query,
+                            "sources": [asdict(source) for source in sources],
+                            "draft": draft_payload(draft) if draft else None,
+                            "reason": None if draft else (
+                                "Pending research queue is full." if candidate else
+                                "No claim passed the source quotation and model review checks."
+                            ),
+                        })
+                    except WebSocketDisconnect:
+                        raise
+                    except (ResearchError, ValueError) as exc:
+                        await websocket.send_json({"type": "error", "message": str(exc)})
+                    except Exception:
+                        logger.exception("Ripley research analysis failed")
+                        await websocket.send_json({
+                            "type": "error", "message": "Research analysis failed. No knowledge was saved.",
+                        })
+                    await websocket.send_json({"type": "state", "state": "idle"})
                     continue
 
                 if kind == "reset":
@@ -149,6 +197,7 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                         })
                     else:
                         api.state.proposals.clear()
+                        api.state.research.clear()
                         await websocket.send_json({
                             "type": "state", "state": "idle", "history_reset": True,
                         })
