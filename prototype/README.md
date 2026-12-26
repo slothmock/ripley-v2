@@ -591,8 +591,10 @@ entries to free space.
 The Pi service polls the inbox about every two seconds **between turns**,
 using the existing authenticated WebSocket. It caches unread items
 in RAM and shows a small amber notification dot on the idle face. Ripley smoothly
-looks up and right towards the dot while idle, still blinking, and resumes
-normal gaze after the inbox is cleared or a conversation begins.
+alternates between a short glance up-right at the dot (0.9–1.4 seconds)
+and looking forward at the user (3–6 seconds), with smooth transitions and
+normal blinking. Unchanged inbox polls do not restart the animation. Normal
+gaze resumes when the inbox is cleared or a conversation begins.
 The testing console checks the local cache independently and prints new
 notifications, including while waiting for input; notifications arriving
 during a streamed response print after that turn. A closed console does

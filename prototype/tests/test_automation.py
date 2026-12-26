@@ -203,3 +203,56 @@ class NotificationGazeTests(unittest.TestCase):
         screen.frame()
         now[0] = 1.3
         self.assertEqual(screen.face._gaze(now[0]), (0., 0.))
+
+
+    def test_notification_gaze_alternates_without_restarting_on_polls(self):
+        now = [0.]
+        screen = FaceScreen(Mock(), clock=lambda: now[0])
+        screen.set_status("Ready")
+        screen.set_notifications(1)
+        screen.frame()
+        glance_end = screen._notification_glance_until
+        self.assertTrue(0.9 <= glance_end <= 1.4)
+        now[0] = 0.4
+        screen.frame()
+        screen.set_notifications(1)
+        self.assertEqual(screen._notification_glance_until, glance_end)
+        self.assertEqual(screen.face._gaze(now[0]), (10., -16.))
+
+        now[0] = glance_end
+        screen.frame()
+        forward_end = screen._notification_glance_until
+        self.assertTrue(3.0 <= forward_end - glance_end <= 6.0)
+        now[0] += 0.4
+        frame = screen.frame()
+        self.assertEqual(screen.face._gaze(now[0]), (0., 0.))
+        self.assertEqual(frame.getpixel((116, 12)), (255, 183, 65))
+
+        now[0] = forward_end
+        screen.frame()
+        now[0] += 0.4
+        screen.frame()
+        self.assertEqual(screen.face._gaze(now[0]), (10., -16.))
+        screen.set_notifications(0)
+        frame = screen.frame()
+        self.assertIsNone(screen.face._gaze_target)
+        self.assertIsNone(screen._notification_glance_until)
+        self.assertNotEqual(frame.getpixel((116, 12)), (255, 183, 65))
+
+    def test_conversation_interrupts_even_during_forward_pause(self):
+        now = [0.]
+        screen = FaceScreen(Mock(), clock=lambda: now[0])
+        screen.set_status("Ready")
+        screen.set_notifications(1)
+        screen.frame()
+        now[0] = screen._notification_glance_until
+        screen.frame()
+        self.assertEqual(screen.face._gaze_target, (0., 0.))
+        screen.set_status("Thinking")
+        frame = screen.frame()
+        self.assertIsNone(screen.face._gaze_target)
+        self.assertIsNone(screen._notification_glance_until)
+        self.assertNotEqual(frame.getpixel((116, 12)), (255, 183, 65))
+        screen.set_status("Ready")
+        screen.frame()
+        self.assertEqual(screen.face._gaze_target, (10., -16.))

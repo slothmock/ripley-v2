@@ -36,13 +36,37 @@ class FaceScreen:
         self._status = "Connecting"
         self._neutral_at = None
         self._notification_count = 0
+        self._notification_glance_until = None
+        self._notification_looking_at_dot = False
         self._reset_until = 0
 
     def set_notifications(self, count):
         self._notification_count = count
+        if not count:
+            self._notification_glance_until = None
+
+    def _notification_gaze(self, now, attention):
+        """Alternate a short glance with a longer, forward-facing pause."""
+        if not attention:
+            self._notification_glance_until = None
+            self._notification_looking_at_dot = False
+            return None
+        if self._notification_glance_until is None:
+            self._notification_looking_at_dot = True
+        elif now >= self._notification_glance_until:
+            self._notification_looking_at_dot = not self._notification_looking_at_dot
+        else:
+            return (10.0, -16.0) if self._notification_looking_at_dot else (0.0, 0.0)
+        # Jitter the pauses, rather than moving like a fixed metronome.
+        pause = (self.face.rng.uniform(0.9, 1.4) if self._notification_looking_at_dot
+                 else self.face.rng.uniform(3.0, 6.0))
+        self._notification_glance_until = now + pause
+        return (10.0, -16.0) if self._notification_looking_at_dot else (0.0, 0.0)
 
     def set_status(self, status):
         expression = STATUSES[status]
+        if status != "Ready":
+            self._notification_glance_until = None
         if status == "Reset":
             from face import RESET_DURATION
             self._reset_until = self.clock() + RESET_DURATION
@@ -68,7 +92,7 @@ class FaceScreen:
             self.face.set_expression("neutral")
         attention = bool(self._notification_count and self._status in ("Ready", "Reset")
                          and now >= self._reset_until and self._neutral_at is None)
-        self.face.set_gaze_target((10.0, -16.0) if attention else None)
+        self.face.set_gaze_target(self._notification_gaze(now, attention))
         frame = self.face.render(now)
         if self._notification_count and self._status in ("Ready", "Reset") and now >= self._reset_until:
             from PIL import ImageDraw
@@ -79,7 +103,7 @@ class FaceScreen:
         from face import EXIT_DURATION
 
         self._neutral_at = None
-        self._notification_count = 0
+        self.set_notifications(0)
         self.face.set_gaze_target(None)
         self.face.play_effect("exit")
         await asyncio.sleep(EXIT_DURATION)
