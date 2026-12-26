@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import inspect
 import sqlite3
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
@@ -124,6 +125,14 @@ class Conversation:
         async with self._lock:
             return await analyze(query, sources, self.brain)
 
+    async def execute_tool(self, registry, name, arguments, *, origin, prompt, save=False):
+        """Serialize tools with inference and reset, optionally recording the exact result."""
+        async with self._lock:
+            result = await registry.invoke(name, arguments, origin=origin, prompt=prompt)
+            if save:
+                self.history.append(prompt.strip(), result.answer)
+            return result
+
     async def reply(self, prompt: str, *, on_proposal=None) -> AsyncIterator[str]:
         """Stream a response, persist its completed pair before acknowledging done."""
         prompt = prompt.strip()
@@ -155,7 +164,9 @@ class Conversation:
             self.history.append(prompt, reply)
             key = parser.key()
             if key is not None and on_proposal is not None:
-                on_proposal(key, prompt)
+                proposal = on_proposal(key, prompt)
+                if inspect.isawaitable(proposal):
+                    await proposal
 
 
 async def main() -> None:

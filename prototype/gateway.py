@@ -13,10 +13,12 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from core.conversation import ContextBudgetError, Conversation
 from core.history import SQLiteHistory
-from core.memory import SQLiteMemory, normalize_key, validate_value
+from core.memory import SQLiteMemory, normalize_key
 from core.knowledge import SQLiteKnowledge
 from core.proposals import PendingProposals
 from core.research import TavilySearch, ResearchError, PendingResearch, draft_payload
+from core.intent import route_intent
+from core.tools import build_registry, ToolError
 
 
 logger = logging.getLogger(__name__)
@@ -24,7 +26,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_HISTORY = ROOT / "data" / "history.sqlite3"
 
 
-def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=None, search_provider=None):
+def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=None, search_provider=None, clock=None):
     if not device_key:
         raise RuntimeError("Set RIPLEY_DEVICE_KEY before starting the gateway.")
 
@@ -43,6 +45,12 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
         api.state.conversation = Conversation(
             brain=brain, history=history, memory_reader=api.state.memory.list,
             knowledge_reader=api.state.knowledge.list,
+        )
+        api.state.tools = build_registry(
+            brain=api.state.conversation.brain, memory=api.state.memory,
+            knowledge=api.state.knowledge, proposals=api.state.proposals,
+            research=api.state.research, search_provider=api.state.search_provider,
+            **({"now": clock} if clock is not None else {}),
         )
         yield
 
@@ -157,25 +165,12 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                 if kind == "research":
                     await websocket.send_json({"type": "state", "state": "thinking"})
                     try:
-                        try:
-                            query = validate_value(message.get("query"))
-                        except ValueError as exc:
-                            raise ValueError("Enter a public research query of 1–400 UTF-8 bytes.") from exc
-                        sources = await api.state.search_provider.search(query)
-                        assessment = await conversation.assess_research(query, sources)
-                        candidate = assessment.candidate
-                        draft = api.state.research.add(candidate) if candidate else None
-                        await websocket.send_json({
-                            "type": "research.result",
-                            "query": query,
-                            "answer": assessment.answer,
-                            "sources": [asdict(source) for source in sources],
-                            "draft": draft_payload(draft) if draft else None,
-                            "reason": None if draft else (
-                                "Pending research queue is full." if candidate else
-                                "No claim passed the source quotation and model review checks."
-                            ),
-                        })
+                        result = await conversation.execute_tool(
+                            api.state.tools, "research", {"query": message.get("query")},
+                            origin="explicit_command", prompt="",
+                        )
+                        for event in result.events:
+                            await websocket.send_json(event)
                     except WebSocketDisconnect:
                         raise
                     except (ResearchError, ValueError) as exc:
@@ -221,32 +216,46 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                 await websocket.send_json({"type": "state", "state": "thinking"})
 
                 try:
-                    proposals = []
+                    intent = route_intent(prompt)
+                    if intent is not None:
+                        result = await conversation.execute_tool(
+                            api.state.tools, intent.tool, intent.arguments,
+                            origin="user_intent", prompt=prompt, save=True,
+                        )
+                        if not result.report_only:
+                            # Same streaming protocol; no Pi/client changes.
+                            await websocket.send_json({"type": "text.delta", "text": result.answer})
+                            await websocket.send_json({"type": "text.done"})
+                        for event in result.events:
+                            await websocket.send_json(event)
+                    else:
+                        suggestions = []
 
-                    def propose(key, original_prompt):
-                        if any(item.key == key for item in api.state.memory.list()):
-                            return
-                        pending = api.state.proposals.add(key, original_prompt)
-                        if pending:
-                            proposals.append(pending)
+                        async def propose(key, original_prompt):
+                            # Called inside the conversation lock, so a reset cannot
+                            # interleave with a completed reply and its proposal.
+                            try:
+                                result = await api.state.tools.invoke(
+                                    "memory.suggest", {"key": key},
+                                    origin="model_proposal", prompt=original_prompt,
+                                )
+                            except ValueError:
+                                return
+                            suggestions.extend(result.events)
 
-                    async with aclosing(conversation.reply(prompt, on_proposal=propose)) as stream:
-                        async for chunk in stream:
-                            await websocket.send_json({
-                                "type": "text.delta",
-                                "text": chunk,
-                            })
+                        async with aclosing(conversation.reply(prompt, on_proposal=propose)) as stream:
+                            async for chunk in stream:
+                                await websocket.send_json({
+                                    "type": "text.delta", "text": chunk,
+                                })
 
-                    await websocket.send_json({"type": "text.done"})
-                    for item in proposals:
-                        await websocket.send_json({
-                            "type": "memory.proposal", "id": item.id,
-                            "key": item.key, "value": item.value,
-                        })
+                        await websocket.send_json({"type": "text.done"})
+                        for event in suggestions:
+                            await websocket.send_json(event)
 
                 except WebSocketDisconnect:
                     raise
-                except ContextBudgetError as exc:
+                except (ContextBudgetError, ResearchError, ToolError, ValueError) as exc:
                     await websocket.send_json({"type": "error", "message": str(exc)})
                 except sqlite3.Error:
                     logger.exception("Ripley history operation failed")

@@ -446,8 +446,8 @@ From the Pi console:
 Only the explicit public query is sent to the provider, not the chat
 transcript, personality, approved memories or reviewed knowledge.
 Do not include personal or secret data in the query. Ordinary chat
-does not automatically trigger external searches: Ripley may suggest
-using /research, and you choose the public query.
+does not automatically trigger external searches unless the current message
+explicitly requests a lookup (see intent routing below). You choose the public query.
 
 The provider returns extracted text from search results (not its own
 generated answer). The gateway selects bounded raw-text excerpts from
@@ -477,9 +477,10 @@ model response is invalid. With only one usable source or insufficient
 evidence, Ripley gives a qualified answer without creating a draft. The
 conversational summary is not the claim being approved. A research candidate
 shows source titles, original URLs and checked excerpts. Inspect the original
-pages yourself before approval. No
-research output is added to chat history, memory or knowledge
-automatically. Approval persists the exact user-reviewed claim and
+pages yourself before approval. Explicit /research reports are not added to
+chat history. Natural-language research records the actual conversational
+answer in the ordinary transcript, not as verified knowledge. Neither path
+automatically writes approved memory or knowledge. Approval persists the exact user-reviewed claim and
 both evidence quotes with source URLs and retrieval timestamps, plus
 a review timestamp and research origin, in the existing knowledge
 table. Existing databases migrate automatically. The first reference
@@ -493,6 +494,51 @@ This is a source-grounded research workflow, not a guarantee of truth.
 The search provider may extract incomplete or outdated pages; the
 model may misinterpret even exact quotes. Human approval remains
 required. No live provider calls are required for the automated tests.
+
+## Tool registry and natural-language intent routing
+
+The mainframe now routes clear, single-action requests to a small
+allowlisted registry before ordinary Ollama conversation. This initial
+router is deterministic (no extra model inference, no hidden context
+or autonomous tool loop). Examples:
+
+| Message typed normally | Tool |
+| --- | --- |
+| What time is it? | Mainframe local clock |
+| What's today's date? | Mainframe local date |
+| What do you remember about me? | Read approved memories |
+| Show me your knowledge base | Read reviewed knowledge |
+| Remember that I prefer Python. | Request approval for the literal user message |
+| Find out when the Raspberry Pi Zero 2 W was released | Public research |
+| Could you look up device capacity? | Public research |
+
+The gateway owns the registry, checks the tool's permitted origin and
+exact argument fields, and runs at most one routed tool per request.
+Ambiguous wording, quoted examples, mixed commands and other requests
+fall back to normal chat. It is not a general natural-language
+understanding engine; use the original slash commands if a phrase is not
+recognized. Time/date reflect the Windows mainframe's configured clock
+and time zone, not a guessed user location.
+
+Natural-language memory requests create pending proposals with a stable
+key and the exact original message. Ripley's existing model-generated
+memory suggestion marker also goes through the registry. Neither can
+commit or replace a memory; use /approve ID or /reject ID. The model
+cannot invoke arbitrary tools, send searches, approve, delete, execute
+shell commands, or modify knowledge. Explicit authenticated slash
+commands retain their existing behavior.
+
+A recognized natural-language public research request authorizes sending
+its literal query to Tavily, just like /research. No conversation
+history, memory, personality, or model-generated query is forwarded.
+The router filters some obvious private-query patterns but cannot reliably
+detect all sensitive content; never include private data in search requests.
+The existing local evidence assessment and explicit approval still apply.
+The actual natural-language tool answer is stored in ordinary conversation
+history (not promoted to approved memory or reviewed knowledge).
+Read-only lists display at most ten entries; use /memories or /knowledge
+for the full list. No new Pi code, dependencies, network ports, or
+database migration are needed.
 
 ## Protocol
 
