@@ -115,8 +115,8 @@ Run a particular expression indefinitely with:
 
 ### Panel calibration
 
-The face driver defaults to BGR correction and a one-pixel X/Y offset for
-the current panel. These are provisional hardware-specific settings.
+The face driver defaults to BGR correction, X offset 2 and Y offset 1,
+verified on Ripley’s physical panel. Other panels may need different settings.
 Stop any other TFT process and run:
 
 ```bash
@@ -128,7 +128,7 @@ white one-pixel border is visible continuously on all four edges.
 If alignment is still off, try different offsets without changing code:
 
 ```bash
-RIPLEY_TFT_X_OFFSET=2 RIPLEY_TFT_Y_OFFSET=1 .venv/bin/python tft.py
+RIPLEY_TFT_X_OFFSET=0 RIPLEY_TFT_Y_OFFSET=0 .venv/bin/python tft.py
 ```
 
 Use `RIPLEY_TFT_BGR=0` to disable the colour-order correction if needed.

@@ -7,7 +7,7 @@ from contextlib import ExitStack
 class TFTDisplay:
     def __init__(self):
         # Panel-specific calibration. Override on the Pi without editing code.
-        self.x_offset = int(os.getenv("RIPLEY_TFT_X_OFFSET", "1"))
+        self.x_offset = int(os.getenv("RIPLEY_TFT_X_OFFSET", "2"))
         self.y_offset = int(os.getenv("RIPLEY_TFT_Y_OFFSET", "1"))
         bgr = os.getenv("RIPLEY_TFT_BGR", "1")
         if bgr not in ("0", "1"):

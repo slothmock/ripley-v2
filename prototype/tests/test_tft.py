@@ -9,15 +9,15 @@ class TFTTests(unittest.TestCase):
     def test_defaults(self):
         with patch.dict(os.environ, {}, clear=True):
             display = TFTDisplay()
-        self.assertEqual((display.x_offset, display.y_offset, display.bgr), (1, 1, True))
+        self.assertEqual((display.x_offset, display.y_offset, display.bgr), (2, 1, True))
 
     def test_override(self):
         with patch.dict(os.environ, {
-            "RIPLEY_TFT_X_OFFSET": "2", "RIPLEY_TFT_Y_OFFSET": "0",
+            "RIPLEY_TFT_X_OFFSET": "0", "RIPLEY_TFT_Y_OFFSET": "0",
             "RIPLEY_TFT_BGR": "0",
         }):
             display = TFTDisplay()
-        self.assertEqual((display.x_offset, display.y_offset, display.bgr), (2, 0, False))
+        self.assertEqual((display.x_offset, display.y_offset, display.bgr), (0, 0, False))
 
     def test_calibration_frame(self):
         frame = calibration_frame()
