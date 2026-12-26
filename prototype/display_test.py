@@ -1,20 +1,19 @@
-"""Check the display independently from the gateway."""
+"""Check the calibrated display independently of the gateway."""
 
 import time
 
-from pi_client import Screen
+from tft import TFTDisplay, calibration_frame
 
 
 def main():
-    screen = Screen()
     try:
-        screen.render("Ready", "Ripley display test\n128 x 160\nCS: GPIO23")
-        time.sleep(5)
-        screen.render("Thinking", "Testing status...")
-        time.sleep(2)
-        screen.render("Ready", "Display test complete.")
+        with TFTDisplay() as display:
+            display.image(calibration_frame())
+            print("Check the RGB bars and all four edges. Ctrl+C to exit.")
+            while True:
+                time.sleep(1)
     except KeyboardInterrupt:
-        screen.render("Offline", "Test stopped.")
+        pass
 
 
 if __name__ == "__main__":

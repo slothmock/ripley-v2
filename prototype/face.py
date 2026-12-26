@@ -28,11 +28,9 @@ class Pose:
 MINT = (84, 230, 186)
 POSES = {
     "neutral": Pose((28, 34, 0, 0, 0), (28, 34, 0, 0, 0), (22, 4, 0), MINT),
-    "happy": Pose((28, 8, -2, 0, -9), (28, 8, -2, 0, -9), (26, 4, 8), MINT),
     "thinking": Pose((23, 34, -5, 0, 0), (23, 34, -5, 0, 0), (15, 4, 0), (154, 175, 255)),
-    "curious": Pose((28, 43, -3, 0, 0), (28, 23, 5, 0, 0), (9, 7, 0), MINT),
-    "annoyed": Pose((28, 24, 3, 20, 0), (28, 24, 3, -20, 0), (22, 4, 0), (240, 187, 101)),
-    "sleepy": Pose((28, 6, 7, 0, 0), (28, 6, 7, 0, 0), (10, 6, 0), (112, 141, 158)),
+    "replying": Pose((28, 8, -2, 0, -9), (28, 8, -2, 0, -9), (26, 4, 8), MINT),
+    "error": Pose((28, 14, 4, 0, 0), (28, 14, 4, 0, 0), (22, 4, -4), (240, 187, 101)),
 }
 EXPRESSIONS = tuple(POSES)
 
@@ -169,9 +167,9 @@ def main():
     parser.add_argument("--preview", type=Path, help="Save a contact sheet without GPIO")
     args = parser.parse_args()
     if args.preview:
-        sheet = Image.new("RGB", (WIDTH * 3, HEIGHT * 2), BACKGROUND)
+        sheet = Image.new("RGB", (WIDTH * 2, HEIGHT * 2), BACKGROUND)
         for i, expression in enumerate(EXPRESSIONS):
-            sheet.paste(Face(expression).render(), ((i % 3) * WIDTH, (i // 3) * HEIGHT))
+            sheet.paste(Face(expression).render(), ((i % 2) * WIDTH, (i // 2) * HEIGHT))
         sheet.save(args.preview)
         return
 

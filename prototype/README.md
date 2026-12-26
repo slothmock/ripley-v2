@@ -7,8 +7,7 @@ does not replace the existing Ripley v2 backend or its API.
 
 The Windows mainframe runs the Ollama model, personality, conversation state
 and FastAPI WebSocket gateway. The Pi Zero 2 W sends typed input (currently
-over an SSH terminal), receives streamed text in the console. The standalone expression engine
-animates Ripley's face on the 128×160 SPI TFT. No inference runs on the Pi.
+over an SSH terminal), receives streamed text in the console. The same Pi client animates Ripley's face on the 128×160 SPI TFT. No inference runs on the Pi.
 
 ## Windows mainframe
 
@@ -72,7 +71,7 @@ adjust if the actual controller differs.
 | RESET | 25 | 22 |
 
 Retain the working power, ground and backlight wiring. If CS was moved to
-BCM16 instead of physical pin 16, change board.D23 to board.D16 in tft.py and the legacy pi_client.py.
+BCM16 instead of physical pin 16, change board.D23 to board.D16 in tft.py.
 
 Configure the endpoint and key (substitute the mainframe LAN address):
 
@@ -84,7 +83,7 @@ export RIPLEY_DEVICE_KEY
 .venv/bin/python pi_client.py --no-display
 ```
 
-The legacy text screen is still available for diagnostics (stop the face process first):
+Once networking works, launch the normal client to animate the face while all chat stays in the console:
 
 ```bash
 .venv/bin/python pi_client.py
@@ -96,21 +95,34 @@ Automatic startup, reconnection, microphone input and speakers are later work.
 
 ## Ripley's face
 
-Use two SSH sessions during development: one for console chat
-(`pi_client.py --no-display`) and one for the face. The standalone animation
-does not need an API key, network connection, or mainframe.
+The normal client maps the existing gateway protocol to four expressions:
+
+| Client state | Expression |
+| --- | --- |
+| Connected / idle | neutral |
+| Connecting / thinking | thinking |
+| Streaming reply | replying |
+| Inference failure / connection lost | error |
+
+Expressions are functional status cues, not AI-selected emotions. The
+animation runs as a separate asynchronous task, including when waiting for
+terminal input. The reply expression is briefly held after completion
+so short replies remain visible. An inference failure stays visible until
+the next turn or reset. If the server disconnects at the input prompt,
+the face shows the error and the console asks you to press Enter to exit.
+Reconnection remains manual.
+
+For a standalone hardware demo (stop the normal client first):
 
 ```bash
 .venv/bin/python face.py --demo
 ```
 
-The demo cycles every four seconds through neutral, happy, thinking,
-curious, annoyed and sleepy. Blinking and gaze shifts run locally, with
-smooth expression transitions. Press Ctrl+C to stop and release GPIO.
-Run a particular expression indefinitely with:
+The demo cycles every four seconds through neutral, thinking, replying and
+error. Press Ctrl+C to stop and release GPIO. To hold a single expression:
 
 ```bash
-.venv/bin/python face.py --expression curious
+.venv/bin/python face.py --expression thinking
 ```
 
 ### Panel calibration
@@ -132,21 +144,19 @@ RIPLEY_TFT_X_OFFSET=0 RIPLEY_TFT_Y_OFFSET=0 .venv/bin/python tft.py
 ```
 
 Use `RIPLEY_TFT_BGR=0` to disable the colour-order correction if needed.
-The same environment variables apply to `face.py`; the legacy text
-client retains its original settings.
+The same environment variables apply to `face.py`, `pi_client.py` and `display_test.py`.
 
-The default target is 15 FPS; use `--fps 10` if the Pi struggles.
+Both face programs target 15 FPS; use `--fps 10` if the Pi struggles.
 To render a PNG contact sheet without claiming GPIO:
 
 ```bash
 .venv/bin/python face.py --preview faces.png
 ```
 
-The contact sheet order is neutral, happy, thinking, curious, annoyed,
-sleepy (left to right, top to bottom). The face process owns the TFT:
-do not run it alongside the legacy text display or an existing display
-cron job. AI-controlled expression selection and voice animation will
-be integrated later.
+The contact sheet order is neutral, thinking, replying, error (left to
+right, top to bottom). Only one process can own the TFT at a time: do not
+run the demo, calibration utility or an old display cron job alongside
+the normal client. AI-controlled emotion and voice animation are later work.
 
 ## Protocol
 

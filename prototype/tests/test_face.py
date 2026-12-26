@@ -28,16 +28,16 @@ class FaceTests(unittest.TestCase):
         self.assertEqual(len(set(frames)), len(EXPRESSIONS))
 
     def test_transition_and_interrupt_have_no_jump(self):
-        self.face.set_expression("happy", duration=1)
+        self.face.set_expression("replying", duration=1)
         self.assertEqual(self.face.pose(), POSES["neutral"])
         self.clock.now = 0.5
         middle = self.face.pose()
         self.assertNotEqual(middle, POSES["neutral"])
-        self.assertNotEqual(middle, POSES["happy"])
-        self.face.set_expression("curious", duration=1)
+        self.assertNotEqual(middle, POSES["replying"])
+        self.face.set_expression("error", duration=1)
         self.assertEqual(self.face.pose(), middle)
         self.clock.now = 1.5
-        self.assertEqual(self.face.pose(), POSES["curious"])
+        self.assertEqual(self.face.pose(), POSES["error"])
 
     def test_immediate_expression_and_invalid_input(self):
         self.face.set_expression("thinking", duration=0)
