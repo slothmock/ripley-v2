@@ -113,6 +113,28 @@ Run a particular expression indefinitely with:
 .venv/bin/python face.py --expression curious
 ```
 
+### Panel calibration
+
+The face driver defaults to BGR correction and a one-pixel X/Y offset for
+the current panel. These are provisional hardware-specific settings.
+Stop any other TFT process and run:
+
+```bash
+.venv/bin/python tft.py
+```
+
+Check that the red, green and blue bars match their labels and that the
+white one-pixel border is visible continuously on all four edges.
+If alignment is still off, try different offsets without changing code:
+
+```bash
+RIPLEY_TFT_X_OFFSET=2 RIPLEY_TFT_Y_OFFSET=1 .venv/bin/python tft.py
+```
+
+Use `RIPLEY_TFT_BGR=0` to disable the colour-order correction if needed.
+The same environment variables apply to `face.py`; the legacy text
+client retains its original settings.
+
 The default target is 15 FPS; use `--fps 10` if the Pi struggles.
 To render a PNG contact sheet without claiming GPIO:
 
