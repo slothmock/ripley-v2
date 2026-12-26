@@ -4,6 +4,7 @@ import hmac
 import logging
 import os
 import sqlite3
+from dataclasses import asdict
 from contextlib import aclosing, asynccontextmanager
 from json import JSONDecodeError
 from pathlib import Path
@@ -12,6 +13,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from core.conversation import ContextBudgetError, Conversation
 from core.history import SQLiteHistory
+from core.memory import SQLiteMemory, normalize_key
 
 
 logger = logging.getLogger(__name__)
@@ -27,8 +29,10 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
     async def lifespan(api):
         # One companion, one durable history and one shared serialization lock.
         # Fail at startup if we cannot open the history; never silently forget.
+        history = SQLiteHistory(history_path)
+        api.state.memory = SQLiteMemory(history_path)
         api.state.conversation = Conversation(
-            brain=brain, history=SQLiteHistory(history_path)
+            brain=brain, history=history, memory_reader=api.state.memory.list,
         )
         yield
 
@@ -51,7 +55,7 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
 
         try:
             await websocket.send_json({
-                "type": "state", "state": "idle", "history": "persistent",
+                "type": "state", "state": "idle", "history": "persistent", "memory": "explicit",
             })
 
             while True:
@@ -71,7 +75,37 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                     })
                     continue
 
-                if message.get("type") == "reset":
+                kind = message.get("type")
+                # Only authenticated, explicit protocol commands enter this
+                # branch. Chat and streamed model output cannot write here.
+                if kind in ("memory.remember", "memory.list", "memory.forget"):
+                    try:
+                        if kind == "memory.remember":
+                            memory, replaced = api.state.memory.remember(
+                                message.get("key"), message.get("value")
+                            )
+                            result = {"action": "remember", "item": asdict(memory),
+                                      "replaced": replaced}
+                        elif kind == "memory.list":
+                            result = {"action": "list", "items": [
+                                asdict(item) for item in api.state.memory.list()
+                            ]}
+                        else:
+                            key = normalize_key(message.get("key"))
+                            result = {"action": "forget", "key": key,
+                                      "removed": api.state.memory.forget(key)}
+                        await websocket.send_json({"type": "memory.result", **result})
+                        await websocket.send_json({"type": "state", "state": "idle"})
+                    except ValueError as exc:
+                        await websocket.send_json({"type": "error", "message": str(exc)})
+                    except sqlite3.Error:
+                        logger.exception("Ripley approved memory operation failed")
+                        await websocket.send_json({
+                            "type": "error", "message": "Approved memory operation failed.",
+                        })
+                    continue
+
+                if kind == "reset":
                     try:
                         await conversation.reset()
                     except sqlite3.Error:

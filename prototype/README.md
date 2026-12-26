@@ -90,7 +90,8 @@ Once networking works, launch the normal client to animate the face while all ch
 .venv/bin/python pi_client.py
 ```
 
-Type a message, /reset to delete the saved conversation, or /exit to disconnect.
+Type a message, /help for available commands, /reset to delete the saved
+conversation (but keep approved memory), or /exit to disconnect.
 This interactive version is not suitable for cron: it needs terminal stdin.
 Automatic startup, microphone input and speakers are later work.
 
@@ -204,12 +205,13 @@ does not erase the transcript.
   The model request reserves an 8192-token context and caps generation at
   768 tokens. Oversized current prompts are rejected rather than truncated.
 - Older turns remain on disk but are not searched automatically. No model
-  summaries or inferred user facts are stored as memory. The system prompt
-  distinguishes user statements, prior assistant replies, and uncertainty.
+  summaries or inferred user facts are promoted to approved memory. The system
+  prompt distinguishes user statements, prior assistant replies, and uncertainty.
   These safeguards reduce false recollection but do not guarantee factual
   model output.
-- `/reset` deletes the saved transcript (for every authorized client)
-  and the gateway acknowledges success only after the transaction commits.
+- `/reset` deletes the saved transcript (for every authorized client),
+  not approved long-term memory. The gateway acknowledges success only
+  after the transaction commits.
   It is not a secure erasure of the disk or backups.
 - The SQLite file is local plaintext data, excluded from Git by default;
   keep it and any backups private. If you use a custom path, keep it
@@ -220,13 +222,67 @@ gateway with the same database path and asking about the detail again.
 To confirm the reset behaviour, use a disposable test conversation before
 issuing /reset; it permanently clears the active transcript.
 
+## Explicitly approved long-term memory
+
+The gateway uses a separate `approved_memories` table in the same SQLite
+file. It contains only literal, user-approved key/value statements. They
+are labelled as user-reported information, not independently verified facts.
+
+From the Pi console, use these commands:
+
+| Command | Effect |
+| --- | --- |
+| `/remember name = Jordan` | Explicitly approve a new entry |
+| `/remember favourite_colour = green` | Approve another entry |
+| `/remember favourite_colour = blue` | Replace the existing value |
+| `/memories` | Inspect all entries and their approval timestamps |
+| `/forget favourite_colour` | Remove that exact entry |
+| `/reset` | Clear the conversation transcript, not approved memories |
+
+The command itself is the approval; the gateway processes it directly,
+without sending it to Ollama. Ordinary chat (even "remember my name")
+and model-written text cannot create, edit or delete an entry. The model
+is given read-only memory context, not memory-writing tools. Receipts
+come from the gateway after a successful SQLite operation. On reconnect,
+inspect `/memories` if a receipt was interrupted; commands are not replayed.
+
+Each entry stores the canonical key, literal trimmed user value, UTC
+approval timestamp, and gateway-assigned source `authenticated_user_command`.
+Keys are case-insensitive ASCII letters/digits/dot/underscore/hyphen
+(1–48 characters); values must be printable single-line text up to
+400 UTF-8 bytes. A key is unique, so corrections replace rather than
+accumulate competing approved values. The store holds up to 100 entries.
+
+For each reply, deterministic keyword overlap with keys/values ranks
+entries, with recency used for ties. Up to 1400 additional UTF-8 budget
+units of entries are included before selecting recent conversation turns.
+The gateway places entries in a structured user-role context alongside
+the actual current prompt, not in the system personality. The context
+is not written back into the conversation transcript. Some entries may be
+omitted due to the model's limited context; retrieval is not semantic
+search. Commands embedded within a memory value are treated as data,
+not instructions. The model can still produce mistaken claims, so this
+is a write-authority safeguard, not a truth verification system.
+
+Updates apply to subsequent requests; an already-running reply uses the
+snapshot it began with. All authenticated clients share these entries.
+`/forget` removes the approved entry only: it does not redact mentions
+in the conversation transcript, backups, or other files. To remove both
+the transcript and an approved item, use /forget and /reset (both affect
+all authorized clients). The local plaintext database is not committed
+to Git. There is no secure erasure, encryption, or per-user access control
+beyond the shared gateway key.
+
 ## Protocol
 
 Authenticated WebSocket at /ws. Authorization: Bearer device key.
 Clients send JSON objects such as {"type":"chat","text":"Hello"} or
 {"type":"reset"}. The gateway streams state (idle/thinking), text.delta,
 text.done, and error events. The initial idle state advertises
-`"history":"persistent"`. Reset success includes `"history_reset":true`.
+`"history":"persistent"` and `"memory":"explicit"`. Reset success includes
+`"history_reset":true`. Approved memory commands are `memory.remember`
+(key, value), `memory.list`, and `memory.forget` (key). Successful operations
+return `memory.result` followed by idle; validation failures return error.
 GET /health checks the gateway process, not Ollama readiness.
 
 ## Tests

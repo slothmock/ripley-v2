@@ -49,6 +49,18 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(screen.states, ["Thinking", "Replying", "Ready"])
         self.assertEqual(output.getvalue(), "Ripley: Hello there\n")
 
+    async def test_memory_receipt_is_console_only(self):
+        socket = Socket([
+            {"type": "memory.result", "action": "remember",
+             "item": {"key": "name", "value": "Jordan"}},
+            {"type": "state", "state": "idle"},
+        ])
+        screen = RecordingScreen()
+        with redirect_stdout(io.StringIO()) as output:
+            await receive_turn(socket, screen)
+        self.assertIn("Saved approved memory: name = Jordan", output.getvalue())
+        self.assertEqual(screen.states, ["Ready"])
+
     async def test_inference_failure_preserves_error_on_idle(self):
         socket = Socket([
             {"type": "state", "state": "thinking"},

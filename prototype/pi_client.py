@@ -71,6 +71,52 @@ class TerminalOnly:
         pass
 
 
+def parse_command(prompt):
+    """Only literal console commands become memory operations."""
+    command, _, argument = prompt.partition(" ")
+    command = command.lower()
+    argument = argument.strip()
+    if command == "/remember":
+        key, separator, value = argument.partition("=")
+        if not separator or not key.strip() or not value.strip():
+            raise ValueError("Usage: /remember key = value")
+        return {"type": "memory.remember", "key": key.strip(), "value": value.strip()}
+    if command == "/memories":
+        if argument:
+            raise ValueError("Usage: /memories")
+        return {"type": "memory.list"}
+    if command == "/forget":
+        if not argument:
+            raise ValueError("Usage: /forget key")
+        return {"type": "memory.forget", "key": argument}
+    if command == "/reset" and not argument:
+        return {"type": "reset"}
+    return {"type": "chat", "text": prompt}
+
+
+def print_memory_result(event):
+    action = event.get("action")
+    if action == "remember":
+        item = event["item"]
+        verb = "Updated" if event.get("replaced") else "Saved"
+        print(f"[{verb} approved memory: {item['key']} = {item['value']}]")
+    elif action == "list":
+        items = event.get("items", [])
+        if not items:
+            print("[No approved memories.]")
+        else:
+            print("Approved memories (user-reported):")
+            for item in items:
+                print(f"  {item['key']} = {item['value']}  ({item['approved_at']})")
+    elif action == "forget":
+        if event.get("removed"):
+            print(f"[Removed approved memory: {event['key']}]")
+        else:
+            print(f"[No approved memory with key: {event['key']}]")
+    else:
+        raise ValueError("Unexpected memory result")
+
+
 async def receive_turn(socket, screen):
     """Receive a sequential turn until the gateway is idle."""
     failed = False
@@ -100,6 +146,8 @@ async def receive_turn(socket, screen):
                         print("Ripley: ", end="", flush=True)
                         printed = True
                     print(chunk, end="", flush=True)
+            elif kind == "memory.result":
+                print_memory_result(event)
             elif kind == "text.done":
                 # Wait for idle; completion alone doesn't end the gateway turn.
                 continue
@@ -191,7 +239,7 @@ class GatewayConnection:
                         else:
                             print("\n[Ripley reconnected. Starting a new conversation.]", flush=True)
                     else:
-                        print("\nRipley connected. Use /reset or /exit.", flush=True)
+                        print("\nRipley connected. Use /help for commands.", flush=True)
                     connected_once = True
                     delay = self.retry_initial
                     await socket.wait_closed()
@@ -234,18 +282,25 @@ async def console_loop(connection, prompt_reader=read_prompt):
             continue
         if prompt.lower() == "/exit":
             return
+        if prompt.lower() == "/help":
+            print("/remember key = value   Approve or replace a memory\n"
+                  "/memories             List approved memories\n"
+                  "/forget key           Remove an approved memory\n"
+                  "/reset                Clear conversation history (keep memories)\n"
+                  "/exit                 Disconnect")
+            continue
         socket = connection.socket
         if socket is None:
             print("[Offline: message not sent. Try again after reconnection.]", flush=True)
             continue
-        if prompt.lower() == "/reset":
-            message = {"type": "reset"}
-        else:
+        try:
             if len(prompt) > 2000:
-                print("[Error] Message must be 2000 characters or fewer.")
-                connection.screen.set_status("Error")
-                continue
-            message = {"type": "chat", "text": prompt}
+                raise ValueError("Message must be 2000 characters or fewer.")
+            message = parse_command(prompt)
+        except ValueError as exc:
+            print(f"[Error] {exc}")
+            connection.screen.set_status("Error")
+            continue
         try:
             await socket.send(json.dumps(message))
             await receive_turn(socket, SessionScreen(connection, socket))

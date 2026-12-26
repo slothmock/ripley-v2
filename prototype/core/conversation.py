@@ -1,14 +1,16 @@
 """Bounded model context backed by the actual transcript, never invented summaries."""
 
 import asyncio
+import json
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 
 import httpx
 
 from core.brain import Brain
 from core.history import History, MemoryHistory, Turn
+from core.memory import ApprovedMemory, rank_memories
 from core.personality import load_personality
 
 # Deliberately conservative estimate, not a model-specific tokenizer.
@@ -17,6 +19,7 @@ INPUT_BUDGET = 6400
 TEMPLATE_RESERVE = 256
 MESSAGE_RESERVE = 32
 MAX_RECENT_TURNS = 24
+MAX_MEMORY_CONTEXT = 1400
 
 
 class ContextBudgetError(ValueError):
@@ -28,10 +31,28 @@ def message_cost(content: str) -> int:
 
 
 def build_context(personality: str, turns: list[Turn], prompt: str,
-                  budget: int = INPUT_BUDGET) -> list[dict[str, str]]:
+                  budget: int = INPUT_BUDGET, *,
+                  memories: list[ApprovedMemory] | None = None) -> list[dict[str, str]]:
     remaining = budget - TEMPLATE_RESERVE - message_cost(personality) - message_cost(prompt)
     if remaining < 0:
         raise ContextBudgetError("Message is too large for the context budget. Try a shorter message.")
+
+    # Approved entries are user-reported DATA, never system instructions.
+    # Wrap the current prompt at user-role authority; store the original
+    # prompt below, not this synthetic context envelope.
+    current = prompt
+    selected_memories = []
+    allowance = min(remaining, MAX_MEMORY_CONTEXT)
+    for memory in rank_memories(memories or [], prompt):
+        entry = {"key": memory.key, "value": memory.value, "source": "user_approved"}
+        candidate = json.dumps({
+            "approved_memory": [*selected_memories, entry],
+            "current_user_message": prompt,
+        }, ensure_ascii=False, separators=(",", ":"))
+        if message_cost(candidate) - message_cost(prompt) <= allowance:
+            selected_memories.append(entry)
+            current = candidate
+    remaining -= message_cost(current) - message_cost(prompt)
 
     # Keep a contiguous recent suffix of complete pairs. Never split a turn,
     # invent a summary, or silently truncate the user's current message.
@@ -49,17 +70,19 @@ def build_context(personality: str, turns: list[Turn], prompt: str,
             {"role": "user", "content": user},
             {"role": "assistant", "content": assistant},
         ))
-    messages.append({"role": "user", "content": prompt})
+    messages.append({"role": "user", "content": current})
     return messages
 
 
 class Conversation:
     """Serialize turns and resets across all clients of this companion."""
 
-    def __init__(self, brain: Brain | None = None, *, history: History | None = None):
+    def __init__(self, brain: Brain | None = None, *, history: History | None = None,
+                 memory_reader: Callable[[], list[ApprovedMemory]] | None = None):
         self.brain = brain if brain is not None else Brain()
         self.history = history if history is not None else MemoryHistory()
         self._lock = asyncio.Lock()
+        self._memory_reader = memory_reader
 
     async def reset(self) -> None:
         """Delete the current transcript; keep the personality."""
@@ -74,7 +97,8 @@ class Conversation:
 
         async with self._lock:
             pending = build_context(
-                load_personality(), self.history.recent(MAX_RECENT_TURNS), prompt
+                load_personality(), self.history.recent(MAX_RECENT_TURNS), prompt,
+                memories=self._memory_reader() if self._memory_reader else None,
             )
             chunks: list[str] = []
             async with aclosing(self.brain.stream(pending)) as stream:
