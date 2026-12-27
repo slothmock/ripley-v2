@@ -1,0 +1,25 @@
+menu "Ripley motion (bench prototype)"
+    config RIPLEY_BENCH_OUTPUT
+        bool "Enable PWM on secured, supervised bench only"
+        default n
+        help
+            Never enable for a free-moving robot. Requires external hardware
+            motor cutoff, current limiting, calibrated encoders and all
+            normally-closed interlocks. Distance/tilt sensing is not implemented.
+    config RIPLEY_COUNTS_PER_REV
+        int "Measured quadrature counts per drive sprocket revolution"
+        range 100 20000
+        default 1440
+    config RIPLEY_INVERT_LEFT_ENCODER
+        bool "Invert left encoder sign"
+        default n
+    config RIPLEY_INVERT_RIGHT_ENCODER
+        bool "Invert right encoder sign"
+        default n
+    config RIPLEY_INVERT_LEFT_DIR
+        bool "Invert left driver direction"
+        default n
+    config RIPLEY_INVERT_RIGHT_DIR
+        bool "Invert right driver direction"
+        default n
+endmenu

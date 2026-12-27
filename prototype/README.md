@@ -18,6 +18,13 @@ USB microphone and speaker prototype for the Pi without changing the existing
 TFT wiring or Python services. Build, flash and test it separately before
 adding speech streaming to the gateway.
 
+## ESP32-S3 motion hardware
+
+The separate [Ripley Motion firmware](motion_firmware/README.md) implements
+bench-only dual-track motor control, encoder feedback, interlocks and a
+local UART protocol. Motor outputs are disabled by default; Pi integration
+and navigation sensors are not implemented yet.
+
 ## Windows mainframe
 
 From PowerShell in this directory, with Python 3.10+ and Ollama installed:
