@@ -11,6 +11,13 @@ over an SSH terminal) through a local testing console. A background device
 service owns the persistent gateway connection and animates Ripley's face on
 the 128×160 SPI TFT, independently of the console. No inference runs on the Pi.
 
+## ESP32-S3 audio hardware
+
+The independent [Ripley Audio firmware](audio_firmware/README.md) adds a
+USB microphone and speaker prototype for the Pi without changing the existing
+TFT wiring or Python services. Build, flash and test it separately before
+adding speech streaming to the gateway.
+
 ## Windows mainframe
 
 From PowerShell in this directory, with Python 3.10+ and Ollama installed:
