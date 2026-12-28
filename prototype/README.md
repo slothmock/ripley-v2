@@ -813,11 +813,11 @@ network and TFT tests must be performed on the actual hardware.
 
 Voice is opt-in and runs on the mainframe. Existing console/Pi clients,
 device authentication, conversation history and permission rules are unchanged.
-No physical hardware is required to test it. The first milestone is half-duplex,
-fixed-duration recording, **not** hands-free or live microphone streaming.
-A recording produces a draft transcript; the operator confirms or edits the
-text before it goes through the same chat/intent/permission pipeline.
-Audio is not written to disk; confirmed chat text is saved under the existing
+No physical hardware is required to test it. The desktop client supports
+fixed-duration recording and opt-in continuous, half-duplex conversation.
+Recordings produce draft transcripts. In continuous mode ordinary chat can
+proceed automatically; actionable transcripts require operator confirmation.
+Audio is not written to disk; submitted chat text is saved under the existing
 history policy. Audio transport uses the same authenticated WebSocket; use
 localhost, a trusted LAN or TLS, not an internet-exposed plain WS endpoint.
 
@@ -858,13 +858,51 @@ prompt, which does not echo the key), then:
 Press Enter, choose a recording length (default 5 seconds, maximum 15),
 speak when prompted, inspect the transcript, then confirm or edit it.
 Use /cancel to discard it, /text to enter a typed prompt that receives a
-spoken reply, and /quit to exit. This client opens the microphone only during
-a user-initiated recording; it plays the reply before accepting more input.
+spoken reply, /listen to start continuous conversation, and /quit to exit.
+The microphone only opens during an explicitly started recording or listening
+session. It closes before transcription, inference, confirmation or playback.
 On disconnect it exits rather than replaying a possibly completed turn;
 restart it manually. Start playback at a low system volume. The virtual
 client assumes the default audio devices support the requested sample rates.
 Existing Pi/console clients can keep running independently. Speech
 dependencies are optional: leave RIPLEY_PIPER_VOICE unset to disable voice.
+
+### Continuous conversation (desktop client)
+
+For an existing installation, pull the branch, install the updated client
+requirements with `python -m pip install -r requirements-audio-client.txt`,
+and restart both gateway and client with their existing settings. Do not
+change the device key or the gateway bind address. At the voice menu, type
+`/listen`. Speak when [Listening] appears. Short pauses are tolerated; after
+approximately 750 ms of trailing non-speech frames the utterance is submitted.
+WebRTC VAD runs on the client at 48 kHz mono PCM, 30 ms per frame, mode 2.
+A 300 ms pre-roll retains initial syllables, 90 ms consecutive speech triggers
+capture, and at least 180 ms voiced audio is needed to submit an utterance.
+Whisper's existing server-side VAD still filters audio during transcription.
+
+After Ripley finishes speaking, the client waits 350 ms and opens the mic for
+the next turn. Say "stop listening" or "Ripley, stop listening" to return to the
+menu, let 30 seconds pass without a speech onset, or press Ctrl+C to exit.
+The stop phrase is a transcribed command, not a dedicated wake/stop detector;
+use Ctrl+C if it is misrecognised. Clips reaching the 15-second limit without
+a detected end are discarded rather than submitting partial commands. With
+multiple false starts, total listening per attempt is bounded to 45 seconds.
+
+Continuous mode is not speaker identification or an always-on assistant.
+Anyone or media audible near the microphone can be recognised; start it only
+when appropriate. The client prints microphone activity and never records
+while processing, awaiting typed confirmation or playing audio. Raw audio is
+discarded after use; ordinary submitted speech remains in conversation history.
+A network loss stops the session without replay. Existing fixed-duration mode
+still requires a transcript confirmation for every recording.
+
+The gateway permits auto-submission for ordinary conversation and clock queries.
+Other routed tools and common action phrases require a typed confirmation
+before ordinary chat submission. Unconfirmed chat cannot create model-generated
+memory or task proposals. This conservative rule can ask for confirmation on
+harmless phrases; it is not a semantic classifier or guarantee of transcription
+accuracy. Explicit approval commands are unchanged and not available through
+the automatic speech path.
 
 ### Hardware integration contract: WAV v1
 
@@ -890,6 +928,17 @@ or events for old clients.
    output must resample accordingly. Speech errors use `audio.error` and
    do not roll back a successfully completed text turn.
 
+To opt in to the continuous extension, also send
+`X-Ripley-Audio-Mode: continuous-v1`. The capabilities event includes
+`continuous: true`, and drafts include boolean `requires_confirmation`.
+For an eligible draft, immediately send `{"type":"audio.continue"}` with no
+text override. The gateway consumes the latest server-owned draft once,
+expires it after 60 seconds, and rechecks policy. Any intervening message
+invalidates the draft. For an actionable draft, confirm/edit by typing then
+send the regular chat request. Use `{"type":"audio.discard"}` to invalidate
+the draft and receive idle. Legacy clients receive their original schema and
+cannot use the automatic continuation extension.
+
 No voice-derived approval is inferred. Keep explicit memory/task approvals
 in the authenticated console until a reviewed interface is added. Never
 replay an audio or chat request automatically after reconnect.
@@ -900,6 +949,6 @@ Run the normal Python unittest suite with requirements-test.txt installed.
 Audio protocol tests use injected fake speech models and do not require
 speakers, model downloads or a microphone. Real model installation, recording,
 playback, latency and ESP32/Pi integration need local validation.
-Next: variable-length push-to-talk, VAD-based end-of-turn, sentence-level
-speech streaming, device-service integration, expression events, wake word,
+Next: sentence-level speech streaming, variable-length push-to-talk,
+device-service integration, expression events, wake word,
 and eventually interruption/echo handling.

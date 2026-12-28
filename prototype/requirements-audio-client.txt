@@ -1,2 +1,3 @@
 websockets>=15,<17
 sounddevice>=0.5,<1
+webrtcvad-wheels>=2.0.14,<3

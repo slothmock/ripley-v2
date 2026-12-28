@@ -24,6 +24,7 @@ from core.reminders import ReminderStore
 from core.automation import AutomationStore
 from core.runtime import RuntimeState, SystemSampler, SAMPLE_INTERVAL
 from core.audio import SpeechService, configured_speech, decode_input, send_audio
+from core.voice_policy import requires_confirmation
 
 
 logger = logging.getLogger(__name__)
@@ -155,13 +156,19 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
 
             # Advertise speech only to clients that explicitly opt in.
             voice_client = websocket.headers.get("x-ripley-audio") == "wav-v1"
+            continuous = voice_client and websocket.headers.get("x-ripley-audio-mode") == "continuous-v1"
+            pending_transcript = None
             if voice_client:
-                await websocket.send_json({"type": "audio.capabilities", "enabled": api.state.speech is not None})
+                capabilities = {"type": "audio.capabilities", "enabled": api.state.speech is not None}
+                if continuous:
+                    capabilities["continuous"] = True
+                await websocket.send_json(capabilities)
 
             while True:
                 try:
                     message = await websocket.receive_json()
                 except (JSONDecodeError, UnicodeError, KeyError, TypeError):
+                    pending_transcript = None
                     await websocket.send_json({
                         "type": "error",
                         "message": "Expected a JSON object.",
@@ -169,6 +176,7 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                     continue
 
                 if not isinstance(message, dict):
+                    pending_transcript = None
                     await websocket.send_json({
                         "type": "error",
                         "message": "Expected a JSON object.",
@@ -176,6 +184,25 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                     continue
 
                 kind = message.get("type")
+                # A transcription is eligible for one immediately following
+                # automatic turn on this connection, never for replay.
+                draft = pending_transcript
+                pending_transcript = None
+                auto_voice = False
+                if kind == "audio.discard" and continuous:
+                    await websocket.send_json({"type": "state", "state": "idle"})
+                    continue
+                if kind == "audio.continue":
+                    if (not continuous or not draft or api.state.speech is None
+                            or asyncio.get_running_loop().time() > draft[1]
+                            or requires_confirmation(draft[0])):
+                        await websocket.send_json({"type": "audio.error",
+                                                   "message": "No eligible unconfirmed transcript. Confirm actionable requests manually."})
+                        await websocket.send_json({"type": "state", "state": "idle"})
+                        continue
+                    auto_voice = True
+                    message = {"type": "chat", "text": draft[0], "audio": True}
+                    kind = "chat"
                 if kind == "audio.transcribe":
                     if not voice_client or api.state.speech is None:
                         await websocket.send_json({"type": "audio.error", "message": "Voice mode is unavailable."})
@@ -186,7 +213,11 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                         await websocket.send_json({"type": "state", "state": "transcribing"})
                         transcript = await api.state.speech.transcribe(wav)
                         # Transcription is a draft, not a command or a conversation turn.
-                        await websocket.send_json({"type": "audio.transcript", "text": transcript})
+                        event = {"type": "audio.transcript", "text": transcript}
+                        if continuous:
+                            pending_transcript = (transcript, asyncio.get_running_loop().time() + 60) if transcript else None
+                            event["requires_confirmation"] = requires_confirmation(transcript)
+                        await websocket.send_json(event)
                     except WebSocketDisconnect:
                         raise
                     except ValueError as exc:
@@ -447,7 +478,12 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                                 return
                             suggestions.extend(result.events)
 
-                        async with aclosing(conversation.reply(prompt, on_proposal=propose, on_task_proposal=propose_task)) as stream:
+                        # Unconfirmed speech can converse, but cannot even
+                        # create model-generated actionable proposals.
+                        async with aclosing(conversation.reply(
+                            prompt, on_proposal=None if auto_voice else propose,
+                            on_task_proposal=None if auto_voice else propose_task,
+                        )) as stream:
                             async for chunk in stream:
                                 if wants_audio:
                                     reply_parts.append(chunk)
