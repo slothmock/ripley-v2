@@ -914,7 +914,7 @@ or events for old clients.
 1. Send `{"type":"audio.transcribe","data":"<base64 WAV>"}` (mono signed
    16-bit PCM, 16 or 48 kHz, 1 sample to 15 seconds, at most ~1.45 MB raw;
    malformed or oversized payloads are rejected). ESP32 USB audio uses
-   48 kHz. No byte-stream or simultaneous playback/capture yet.
+   48 kHz. Microphone input is still a complete utterance WAV; no simultaneous playback/capture.
 2. Receive state `transcribing`, then `audio.transcript` with a text field
    (possibly empty), then idle. This does not invoke the model or any tools.
 3. Send explicitly confirmed text using `{"type":"chat","text":"...","audio":true}`.
@@ -949,9 +949,8 @@ Run the normal Python unittest suite with requirements-test.txt installed.
 Audio protocol tests use injected fake speech models and do not require
 speakers, model downloads or a microphone. Real model installation, recording,
 playback, latency and ESP32/Pi integration need local validation.
-Next: sentence-level speech streaming, variable-length push-to-talk,
-device-service integration, expression events, wake word,
-and eventually interruption/echo handling.
+Next: variable-length push-to-talk, wake word activation, measured speech
+latency tuning, and eventually interruption/echo handling.
 
 ### RipleyAudio integration with the Pi device service
 
@@ -1027,6 +1026,65 @@ including negotiated audio support, explicit activation, confirmation,
 cancellation, reconnect, playback state and 48 kHz resampling. Actual
 Pi Zero 2 W USB enumeration, PortAudio device support, sample-rate
 compatibility and latency are not yet hardware-tested. Wake word activation
-and sentence-level output streaming remain future work. Runtime reporting now
+and interruption/echo handling remain future work. Runtime reporting now
 reports speech configuration and opt-in audio-client counts without claiming
 that physical hardware is present or listening.
+
+### Sentence-level output streaming (sentence-v1)
+
+The mainframe can now synthesize the first complete spoken sentence while
+Ollama is still generating the rest of the reply. The shared controller
+receives each WAV and plays it in order, independently of text reception.
+Microphone capture stays closed until **all** playback, the gateway turn and
+the existing 350 ms playback guard have completed. Desktop and Pi opt in
+automatically; no new Python packages or firmware changes are required.
+Update both gateway and client/service and restart them with their existing
+settings. A newer client can still use an older gateway (one WAV after idle);
+a legacy client receives the original single-WAV messages.
+
+The splitter waits for punctuation followed by whitespace, avoids common
+English abbreviations and decimal boundaries, and flushes the final fragment
+on successful completion. Long clauses split at word boundaries where possible
+(320 characters maximum per segment). It is a heuristic, not a perfect
+linguistic parser. Piper synthesizes one segment at a time on the CPU; no
+changes to Ollama or transcription inference. The bounded pending synthesis
+queue holds up to three segments, so text generation may experience backpressure
+if speech inference falls behind. Each segment can introduce a small playback
+gap, especially when opening the USB PCM stream; this is not gapless PCM
+streaming or real-time interruption.
+
+#### Extension to the WAV v1 contract
+
+Include `X-Ripley-Audio-Stream: sentence-v1` alongside existing audio headers.
+The capability event echoes `"stream":"sentence-v1"` for supporting gateways.
+For an audio-requested chat turn:
+
+- `audio.stream.start` announces WAV streaming.
+- Zero or more `audio.start`, `audio.chunk`, `audio.done` sequences, each
+  carrying a zero-based integer `segment` ID. Each segment is a standalone
+  mono PCM WAV. Text deltas and proposal/report events can interleave.
+- `audio.stream.done` carries the count of completed segments. The final
+  gateway idle event follows. The client waits for queued playback before
+  allowing another capture or turn.
+- `audio.stream.abort` terminates an interrupted speech stream. Discard an
+  incomplete segment and cancel active/queued playback; continue reading
+  remaining text/status events until idle. No auto-retry or replay.
+  Speech-model failure does not discard a completed text conversation.
+- The original `text.done` still means a completed text answer was committed
+  according to existing history rules. A spoken prefix can now be heard
+  **before** that commit; if generation fails the partial speech cannot be
+  taken back, and the incomplete turn is not saved.
+
+The speech path is bounded to 48 segments, 4000 input characters, 2 MiB per
+segment and 8 MiB total WAV bytes. At speech limits the text reply remains
+available and an audio error is sent; previously sent speech is never
+silently represented as the complete answer. The client validates sequence,
+size and termination, keeps a bounded playback queue, and never plays
+overlapping segments. On stop/disconnect the audio hardware worker is
+cancelled cooperatively and the existing no-replay reconnect policy applies.
+
+Tests verify that the first audio segment arrives while model generation
+is deliberately held open, segment playback overlaps receiving additional
+text, ordering is correct, and abort/cancellation, history and legacy
+protocol behavior are preserved. Actual Piper speed, USB playback gaps
+and time-to-first-audio on the mainframe and Pi remain to be measured.

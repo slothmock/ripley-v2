@@ -9,6 +9,7 @@ from websockets.exceptions import WebSocketException
 
 from audio.controller import AudioController
 from audio.desktop import DesktopAudio
+from core.speech_stream import STREAM_VERSION
 
 
 async def confirm(draft):
@@ -34,7 +35,7 @@ async def run(url, key):
                                  emit=show)
     async with connect(url, additional_headers={"Authorization": f"Bearer {key}",
                        "X-Ripley-Client": "voice-console", "X-Ripley-Audio": "wav-v1",
-                       "X-Ripley-Audio-Mode": "continuous-v1"},
+                       "X-Ripley-Audio-Mode": "continuous-v1", "X-Ripley-Audio-Stream": STREAM_VERSION},
                        max_size=1_048_576, proxy=None, open_timeout=10) as ws:
         hello = json.loads(await ws.recv())
         if hello.get("state") != "idle":

@@ -10,6 +10,7 @@ from contextlib import suppress
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidURI, WebSocketException
+from core.speech_stream import STREAM_VERSION
 
 
 STATUSES = {
@@ -521,7 +522,8 @@ class GatewayConnection:
                     self.url,
                     additional_headers={
                         "Authorization": f"Bearer {self.key}",
-                        **({"X-Ripley-Audio": "wav-v1", "X-Ripley-Audio-Mode": "continuous-v1"}
+                        **({"X-Ripley-Audio": "wav-v1", "X-Ripley-Audio-Mode": "continuous-v1",
+                            "X-Ripley-Audio-Stream": STREAM_VERSION}
                            if self.audio_requested else {}),
                         "X-Ripley-Client": "pi-service" if self.background else "standalone",
                         "X-Ripley-Display": ("enabled" if isinstance(self.screen, FaceScreen) else

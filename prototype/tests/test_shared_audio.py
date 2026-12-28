@@ -73,6 +73,7 @@ class PiAudioServiceTests(unittest.IsolatedAsyncioTestCase):
         self.messages = []
         self.connections = 0
         self.confirm = False
+        self.streaming = False
         self.wav = make_wav(bytes(200), 22050)
         self.gateway = await serve(self.gateway_handler, "127.0.0.1", 0)
         port = self.gateway.sockets[0].getsockname()[1]
@@ -93,10 +94,11 @@ class PiAudioServiceTests(unittest.IsolatedAsyncioTestCase):
     async def gateway_handler(self, ws):
         self.connections += 1
         self.assertEqual(ws.request.headers["X-Ripley-Audio-Mode"], "continuous-v1")
+        self.assertEqual(ws.request.headers["X-Ripley-Audio-Stream"], "sentence-v1")
         async def send(event):
             await ws.send(json.dumps(event))
         await send({"type": "state", "state": "idle", "reminders": "inbox-v1"})
-        await send({"type": "audio.capabilities", "enabled": True, "continuous": True})
+        await send({"type": "audio.capabilities", "enabled": True, "continuous": True, "stream": "sentence-v1"})
         async for raw in ws:
             msg = json.loads(raw)
             self.messages.append(msg["type"])
@@ -107,10 +109,19 @@ class PiAudioServiceTests(unittest.IsolatedAsyncioTestCase):
             elif msg["type"] in ("audio.continue", "chat"):
                 await send({"type": "state", "state": "thinking"})
                 await send({"type": "text.delta", "text": "Hello"})
-                await send({"type": "text.done"})
-                await send({"type": "audio.start", "bytes": len(self.wav), "format": "wav"})
-                await send({"type": "audio.chunk", "data": base64.b64encode(self.wav).decode()})
-                await send({"type": "audio.done"})
+                if self.streaming:
+                    await send({"type": "audio.stream.start", "format": "wav"})
+                    for i in range(2):
+                        await send({"type": "audio.start", "bytes": len(self.wav), "format": "wav", "segment": i})
+                        await send({"type": "audio.chunk", "data": base64.b64encode(self.wav).decode(), "segment": i})
+                        await send({"type": "audio.done", "segment": i})
+                    await send({"type": "text.done"})
+                    await send({"type": "audio.stream.done", "segments": 2})
+                else:
+                    await send({"type": "text.done"})
+                    await send({"type": "audio.start", "bytes": len(self.wav), "format": "wav"})
+                    await send({"type": "audio.chunk", "data": base64.b64encode(self.wav).decode()})
+                    await send({"type": "audio.done"})
             elif msg["type"] == "reminder.inbox":
                 await send({"type": "reminder.inbox", "items": []})
             await send({"type": "state", "state": "idle"})
@@ -137,6 +148,15 @@ class PiAudioServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.connections, 1)
         await self.device.refresh_notifications()
         self.assertEqual(self.messages[-1], "reminder.inbox")
+
+    async def test_sentence_stream_on_pi_service(self):
+        self.streaming = True
+        await self.command("/listen")
+        await wait_until(lambda: not self.device.user_busy, timeout=3)
+        self.assertEqual(self.messages, ["audio.transcribe", "audio.continue"])
+        self.assertEqual(self.backend.played, [self.wav, self.wav])
+        self.assertEqual(self.connections, 1)
+        self.assertEqual(self.device.voice_state, "idle")
 
     async def test_deferred_confirmation_never_auto_submitted(self):
         self.confirm = True

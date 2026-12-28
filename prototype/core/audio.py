@@ -129,9 +129,12 @@ def configured_speech():
     return LocalSpeech(os.getenv("RIPLEY_WHISPER_MODEL", "base.en"), path)
 
 
-async def send_audio(websocket, wav):
-    await websocket.send_json({"type": "audio.start", "format": "wav", "bytes": len(wav)})
+async def send_audio(websocket, wav, *, send=None, segment=None):
+    """Send one WAV; older clients retain their exact event schema."""
+    send = send if send is not None else websocket.send_json
+    metadata = {} if segment is None else {"segment": segment}
+    await send({"type": "audio.start", "format": "wav", "bytes": len(wav), **metadata})
     for offset in range(0, len(wav), CHUNK_BYTES):
-        await websocket.send_json({"type": "audio.chunk", "data": base64.b64encode(
-            wav[offset:offset + CHUNK_BYTES]).decode("ascii")})
-    await websocket.send_json({"type": "audio.done"})
+        await send({"type": "audio.chunk", "data": base64.b64encode(
+            wav[offset:offset + CHUNK_BYTES]).decode("ascii"), **metadata})
+    await send({"type": "audio.done", **metadata})

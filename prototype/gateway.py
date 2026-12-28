@@ -25,6 +25,7 @@ from core.automation import AutomationStore
 from core.runtime import RuntimeState, SystemSampler, SAMPLE_INTERVAL
 from core.audio import SpeechService, configured_speech, decode_input, send_audio
 from core.voice_policy import requires_confirmation
+from core.speech_stream import SentenceSpeech, STREAM_VERSION
 
 
 logger = logging.getLogger(__name__)
@@ -159,11 +160,14 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
             # Advertise speech only to clients that explicitly opt in.
             voice_client = websocket.headers.get("x-ripley-audio") == "wav-v1"
             continuous = voice_client and websocket.headers.get("x-ripley-audio-mode") == "continuous-v1"
+            sentence_stream = voice_client and websocket.headers.get("x-ripley-audio-stream") == STREAM_VERSION
             pending_transcript = None
             if voice_client:
                 capabilities = {"type": "audio.capabilities", "enabled": api.state.speech is not None}
                 if continuous:
                     capabilities["continuous"] = True
+                if sentence_stream:
+                    capabilities["stream"] = STREAM_VERSION
                 await websocket.send_json(capabilities)
 
             while True:
@@ -429,108 +433,129 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                     continue
 
                 wants_audio = voice_client and message.get("audio") is True
+                send_lock = asyncio.Lock()
+
+                async def send(event):
+                    # Text producer and speech worker share a single serialized writer.
+                    async with send_lock:
+                        await websocket.send_json(event)
+
+                speech_stream = (SentenceSpeech(api.state.speech, send)
+                                 if wants_audio and sentence_stream and api.state.speech is not None else None)
                 reply_parts = []
                 reply_complete = False
-                await websocket.send_json({"type": "state", "state": "thinking"})
-
                 try:
-                    intent = route_intent(prompt)
-                    if intent is not None:
-                        if intent.tool == "runtime.inspect":
-                            # Read live state even during a scheduled model run.
-                            # Do not persist volatile measurements as dialogue history.
-                            result = await api.state.tools.invoke(
-                                intent.tool, intent.arguments, origin="user_intent", prompt=prompt,
-                            )
-                        else:
-                            result = await conversation.execute_tool(
-                                api.state.tools, intent.tool, intent.arguments,
-                                origin="user_intent", prompt=prompt, save=True,
-                            )
-                        if not result.report_only:
-                            # Same streaming protocol; no Pi/client changes.
-                            await websocket.send_json({"type": "text.delta", "text": result.answer})
-                            await websocket.send_json({"type": "text.done"})
-                            if wants_audio:
-                                reply_parts.append(result.answer)
-                            reply_complete = True
-                        for event in result.events:
-                            await websocket.send_json(event)
-                    else:
-                        suggestions = []
+                    await send({"type": "state", "state": "thinking"})
+                    if speech_stream is not None:
+                        await speech_stream.start()
 
-                        async def propose(key, original_prompt):
-                            # Called inside the conversation lock, so a reset cannot
-                            # interleave with a completed reply and its proposal.
-                            try:
-                                result = await api.state.tools.invoke(
-                                    "memory.suggest", {"key": key},
-                                    origin="model_proposal", prompt=original_prompt,
-                                )
-                            except ValueError:
-                                return
-                            suggestions.extend(result.events)
-
-                        async def propose_task(arguments):
-                            try:
-                                result = await api.state.tools.invoke(
-                                    "task.propose", arguments, origin="model_proposal", prompt="",
-                                )
-                            except ValueError:
-                                return
-                            suggestions.extend(result.events)
-
-                        # Unconfirmed speech can converse, but cannot even
-                        # create model-generated actionable proposals.
-                        async with aclosing(conversation.reply(
-                            prompt, on_proposal=None if auto_voice else propose,
-                            on_task_proposal=None if auto_voice else propose_task,
-                        )) as stream:
-                            async for chunk in stream:
-                                if wants_audio:
-                                    reply_parts.append(chunk)
-                                await websocket.send_json({
-                                    "type": "text.delta", "text": chunk,
-                                })
-
-                        await websocket.send_json({"type": "text.done"})
-                        for event in suggestions:
-                            await websocket.send_json(event)
-                        reply_complete = True
-
-                except WebSocketDisconnect:
-                    raise
-                except (ContextBudgetError, ResearchError, ToolError, ValueError) as exc:
-                    await websocket.send_json({"type": "error", "message": str(exc)})
-                except sqlite3.Error:
-                    logger.exception("Ripley history operation failed")
-                    await websocket.send_json({
-                        "type": "error",
-                        "message": "Saved history is unavailable or could not be updated. "
-                                   "Check the mainframe logs.",
-                    })
-                except Exception:
-                    logger.exception("Ripley conversation failed")
-                    await websocket.send_json({
-                        "type": "error",
-                        "message": "Inference failed. Check the mainframe logs.",
-                    })
-
-                if wants_audio and reply_complete:
                     try:
-                        if api.state.speech is None:
-                            raise ValueError("Voice mode is unavailable.")
-                        await websocket.send_json({"type": "state", "state": "synthesizing"})
-                        wav = await api.state.speech.synthesize("".join(reply_parts))
-                        await send_audio(websocket, wav)
+                        intent = route_intent(prompt)
+                        if intent is not None:
+                            if intent.tool == "runtime.inspect":
+                                # Read live state even during a scheduled model run.
+                                # Do not persist volatile measurements as dialogue history.
+                                result = await api.state.tools.invoke(
+                                    intent.tool, intent.arguments, origin="user_intent", prompt=prompt,
+                                )
+                            else:
+                                result = await conversation.execute_tool(
+                                    api.state.tools, intent.tool, intent.arguments,
+                                    origin="user_intent", prompt=prompt, save=True,
+                                )
+                            if not result.report_only:
+                                # Same streaming protocol; no Pi/client changes.
+                                await send({"type": "text.delta", "text": result.answer})
+                                await send({"type": "text.done"})
+                                if speech_stream is not None:
+                                    await speech_stream.feed(result.answer)
+                                elif wants_audio:
+                                    reply_parts.append(result.answer)
+                                reply_complete = True
+                            for event in result.events:
+                                await send(event)
+                            if result.report_only and speech_stream is not None:
+                                reply_complete = True
+                        else:
+                            suggestions = []
+
+                            async def propose(key, original_prompt):
+                                # Called inside the conversation lock, so a reset cannot
+                                # interleave with a completed reply and its proposal.
+                                try:
+                                    result = await api.state.tools.invoke(
+                                        "memory.suggest", {"key": key},
+                                        origin="model_proposal", prompt=original_prompt,
+                                    )
+                                except ValueError:
+                                    return
+                                suggestions.extend(result.events)
+
+                            async def propose_task(arguments):
+                                try:
+                                    result = await api.state.tools.invoke(
+                                        "task.propose", arguments, origin="model_proposal", prompt="",
+                                    )
+                                except ValueError:
+                                    return
+                                suggestions.extend(result.events)
+
+                            # Unconfirmed speech can converse, but cannot even
+                            # create model-generated actionable proposals.
+                            async with aclosing(conversation.reply(
+                                prompt, on_proposal=None if auto_voice else propose,
+                                on_task_proposal=None if auto_voice else propose_task,
+                            )) as stream:
+                                async for chunk in stream:
+                                    await send({"type": "text.delta", "text": chunk})
+                                    if speech_stream is not None:
+                                        await speech_stream.feed(chunk)
+                                    elif wants_audio:
+                                        reply_parts.append(chunk)
+
+                            await send({"type": "text.done"})
+                            for event in suggestions:
+                                await send(event)
+                            reply_complete = True
+
                     except WebSocketDisconnect:
                         raise
-                    except ValueError as exc:
-                        await websocket.send_json({"type": "audio.error", "message": str(exc)})
+                    except (ContextBudgetError, ResearchError, ToolError, ValueError) as exc:
+                        await send({"type": "error", "message": str(exc)})
+                    except sqlite3.Error:
+                        logger.exception("Ripley history operation failed")
+                        await send({
+                            "type": "error",
+                            "message": "Saved history is unavailable or could not be updated. "
+                                       "Check the mainframe logs.",
+                        })
                     except Exception:
-                        logger.warning("Speech synthesis failed")
-                        await websocket.send_json({"type": "audio.error", "message": "Speech synthesis failed."})
-                await websocket.send_json({"type": "state", "state": "idle"})
+                        logger.exception("Ripley conversation failed")
+                        await send({
+                            "type": "error",
+                            "message": "Inference failed. Check the mainframe logs.",
+                        })
+
+                    if speech_stream is not None:
+                        await speech_stream.finish(reply_complete)
+                    elif wants_audio and reply_complete:
+                        try:
+                            if api.state.speech is None:
+                                raise ValueError("Voice mode is unavailable.")
+                            await send({"type": "state", "state": "synthesizing"})
+                            wav = await api.state.speech.synthesize("".join(reply_parts))
+                            await send_audio(websocket, wav)
+                        except WebSocketDisconnect:
+                            raise
+                        except ValueError as exc:
+                            await send({"type": "audio.error", "message": str(exc)})
+                        except Exception:
+                            logger.warning("Speech synthesis failed")
+                            await send({"type": "audio.error", "message": "Speech synthesis failed."})
+                    await send({"type": "state", "state": "idle"})
+                finally:
+                    if speech_stream is not None:
+                        await speech_stream.close()
 
         except WebSocketDisconnect:
             logger.info("Ripley client disconnected")
