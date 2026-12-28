@@ -95,6 +95,16 @@ class RuntimeStateTests(unittest.TestCase):
         self.state.disconnect("pi")
         self.assertEqual(self.state.compact()["pi_sessions_reported"], 0)
 
+    def test_audio_reporting_is_not_hardware_verification(self):
+        self.state.speech_configured = True
+        self.state.connect("pi", "pi-service", "enabled", audio=True)
+        self.assertTrue(self.state.compact()["speech_configured"])
+        self.assertEqual(self.state.compact()["audio_clients_reported"], 1)
+        self.assertIn("readiness unverified", self.state.describe("capabilities"))
+        self.assertIn("does not verify microphone", self.state.describe("status"))
+        self.state.disconnect("pi")
+        self.assertEqual(self.state.compact()["audio_clients_reported"], 0)
+
     def test_database_unavailable_not_zero(self):
         other = RuntimeState(self.path.parent / "empty", brain=FakeBrain(), research_configured=False)
         self.assertIsNone(other.compact()["counts"])

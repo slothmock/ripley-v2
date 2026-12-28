@@ -87,6 +87,11 @@ async def console(path, single=None):
                 if command.lower() == "/help":
                     print_help()
                     print("/status               Device connection and busy status")
+                    print("/listen               Start RipleyAudio continuous conversation")
+                    print("/stop-listening       Stop listening or playback")
+                    print("/voice-status         Check audio state and pending transcript")
+                    print("/voice-confirm [text] Confirm or edit a pending transcript")
+                    print("/voice-cancel         Discard the pending transcript")
                 elif command:
                     if len(command) > 2000:
                         print("[Error] Message must be 2000 characters or fewer.")

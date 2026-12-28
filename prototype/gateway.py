@@ -60,6 +60,7 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
         api.state.automation.recover()
         api.state.runtime = RuntimeState(
             history_path, brain=api.state.conversation.brain,
+            speech_configured=api.state.speech is not None,
             research_configured=(bool(api.state.search_provider.api_key.strip())
                                  if isinstance(api.state.search_provider, TavilySearch) else True),
             **({"now": clock} if clock is not None else {}),
@@ -145,7 +146,8 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
 
         await websocket.accept()
         api.state.runtime.connect(websocket, websocket.headers.get("x-ripley-client"),
-                                  websocket.headers.get("x-ripley-display"))
+                                  websocket.headers.get("x-ripley-display"),
+                                  audio=websocket.headers.get("x-ripley-audio") == "wav-v1")
         conversation = api.state.conversation
 
         try:

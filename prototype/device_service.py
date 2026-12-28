@@ -11,6 +11,7 @@ from pathlib import Path
 from websockets.exceptions import WebSocketException
 from device_ipc import REQUEST_LIMIT, SocketLease, default_socket
 from pi_client import FaceScreen, GatewayConnection, SessionScreen, TerminalOnly, parse_command, receive_turn
+from audio.controller import AudioController
 
 
 class EventSink:
@@ -35,15 +36,145 @@ class EventSink:
 
 
 class DeviceServer:
-    def __init__(self, connection):
+    def __init__(self, connection, audio_backend=None):
         self.connection = connection
+        self.audio_backend = audio_backend
+        self.voice_task = None
+        self.voice_state = "disabled" if audio_backend is None else "idle"
+        self.voice_draft = None
+        self.voice_error = None
+        self.closing = False
         self.turn = asyncio.Lock()
         self.user_busy = False
         self.handlers = set()
         self.notifications = []
         self.notification_socket = None
 
+    def current_draft(self):
+        draft = self.voice_draft
+        if (draft is not None and (draft[0] is not self.connection.socket
+                                  or asyncio.get_running_loop().time() >= draft[2])):
+            self.voice_draft = None
+        return self.voice_draft
+
+    async def stop_voice(self):
+        self.voice_draft = None
+        task = self.voice_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if self.audio_backend is not None:
+            self.voice_state = "idle"
+
+    async def voice_session(self, socket, prompt=None):
+        """Own the gateway reader and hardware for a bounded explicit audio session."""
+        screen = SessionScreen(self.connection, socket)
+
+        def status(state):
+            self.voice_state = state.lower()
+            screen.set_status(state)
+
+        async def event(value):
+            if value.get("type") in ("error", "audio.error"):
+                self.voice_error = "Gateway rejected a voice operation; check mainframe logs."
+
+        controller = AudioController(self.audio_backend, status=status, emit=event)
+        try:
+            async with self.turn:
+                if socket is not self.connection.socket:
+                    return
+                if prompt is None:
+                    draft = await controller.continuous(socket)
+                    if draft and socket is self.connection.socket:
+                        self.voice_draft = (socket, draft, asyncio.get_running_loop().time() + 60)
+                else:
+                    await controller.reply(socket, prompt)
+        except asyncio.CancelledError:
+            # An interrupted receive may leave unread events. Close the
+            # connection rather than giving a dirty stream to another reader.
+            self.connection.offline(socket)
+            with suppress(OSError, WebSocketException):
+                await socket.close()
+            raise
+        except Exception:
+            self.connection.offline(socket)
+            with suppress(OSError, WebSocketException):
+                await socket.close()
+            self.voice_state = "error"
+            self.voice_error = "Audio interrupted. Check USB device selection and gateway connection."
+            # Do not log transcript, raw audio, response or device identifiers.
+            print("[Audio session ended with an error; not replayed.]", flush=True)
+        finally:
+            if self.voice_state != "error":
+                self.voice_state = "idle"
+            # Do not override a newly connected screen.
+            screen.set_status("Ready")
+
+    def start_voice(self, socket, prompt=None):
+        self.user_busy = True
+        self.voice_state = "starting"
+        self.voice_error = None
+        task = asyncio.create_task(self.voice_session(socket, prompt))
+        self.voice_task = task
+
+        def finished(completed):
+            if self.voice_task is completed:
+                self.voice_task = None
+                self.user_busy = False
+                if self.voice_state == "starting":
+                    self.voice_state = "idle"
+            if not completed.cancelled():
+                completed.exception()
+        task.add_done_callback(finished)
+
+    async def voice_command(self, command, emit):
+        name, _, edit = command.partition(" ")
+        name = name.lower()
+        if edit and name != "/voice-confirm":
+            await emit.error(f"Usage: {name}")
+            return
+        if name == "/voice-status":
+            draft = self.current_draft()
+            await emit({"type": "device.audio", "state": "confirmation required" if draft else self.voice_state,
+                        "draft": draft[1] if draft else None, "error": self.voice_error})
+        elif name == "/stop-listening":
+            await self.stop_voice()
+            await emit({"type": "device.audio", "state": self.voice_state})
+        elif name == "/voice-cancel":
+            self.voice_draft = None
+            await emit({"type": "device.audio", "state": self.voice_state})
+        elif name in ("/listen", "/voice-confirm"):
+            if self.closing:
+                await emit.error("Device service is shutting down.")
+                return
+            if self.audio_backend is None:
+                await emit.error("RipleyAudio is disabled.")
+                return
+            if self.user_busy:
+                await emit.error("Ripley is busy. Stop listening or wait for the current turn.")
+                return
+            socket = self.connection.socket
+            if socket is None or not self.connection.audio_supported:
+                await emit.error("Gateway audio unavailable.")
+                return
+            draft = self.current_draft()
+            if name == "/voice-confirm":
+                if draft is None:
+                    await emit.error("No current voice draft to confirm.")
+                    return
+                prompt = edit.strip() or draft[1]
+                self.voice_draft = None
+                self.start_voice(socket, prompt)
+            else:
+                if draft is not None:
+                    await emit.error("Review the pending draft with /voice-status or /voice-cancel.")
+                    return
+                self.start_voice(socket)
+            await emit({"type": "device.audio", "state": self.voice_state})
+        await emit({"type": "state", "state": "idle"})
+
     async def refresh_notifications(self):
+        self.current_draft()
         # A single reader owns the WebSocket at a time. Poll only between
         # ordinary turns; no unsolicited frames can corrupt chat streams.
         if self.user_busy or self.turn.locked():
@@ -90,6 +221,10 @@ class DeviceServer:
                 if not isinstance(command, str) or not command.strip() or len(command) > 2000:
                     raise ValueError("Command must contain 1–2000 characters")
                 command = command.strip()
+                if command.partition(" ")[0].lower() in ("/listen", "/stop-listening", "/voice-status",
+                                                          "/voice-confirm", "/voice-cancel"):
+                    await self.voice_command(command, emit)
+                    return
                 if command.lower() == "/status":
                     await emit({"type": "device.status", "connected": self.connection.socket is not None,
                                 "busy": self.user_busy})
@@ -144,10 +279,10 @@ class DeviceServer:
             self.handlers.discard(task)
 
 
-async def serve_device(url, key, screen, path, stop, *, retry_initial=1, retry_max=30):
+async def serve_device(url, key, screen, path, stop, *, retry_initial=1, retry_max=30, audio_backend=None):
     connection = GatewayConnection(url, key, screen, retry_initial=retry_initial,
-                                   retry_max=retry_max, background=True)
-    device = DeviceServer(connection)
+                                   retry_max=retry_max, background=True, audio=audio_backend is not None)
+    device = DeviceServer(connection, audio_backend)
     server = await asyncio.start_unix_server(device.handle, path=str(path), limit=REQUEST_LIMIT)
     os.chmod(path, 0o600)
     print(f"Device service listening at {path}", flush=True)
@@ -159,20 +294,22 @@ async def serve_device(url, key, screen, path, stop, *, retry_initial=1, retry_m
         for task in done:
             task.result()
     finally:
+        device.closing = True
         server.close()
         await server.wait_closed()
+        await device.stop_voice()
         tasks = [*device.handlers, network, stopping, notifications]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def run_application(url, key, screen, path):
+async def run_application(url, key, screen, path, audio_backend=None):
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
-    service = asyncio.create_task(serve_device(url, key, screen, path, stop))
+    service = asyncio.create_task(serve_device(url, key, screen, path, stop, audio_backend=audio_backend))
     animation = (asyncio.create_task(screen.animate(raise_on_error=True))
                  if isinstance(screen, FaceScreen) else None)
     tasks = [service] + ([animation] if animation else [])
@@ -203,13 +340,20 @@ def main():
     try:
         # The lock is acquired before claiming any hardware.
         with SocketLease(args.socket):
+            audio_backend = None
+            if os.getenv("RIPLEY_AUDIO_ENABLED", "").strip() == "1":
+                from audio.ripley_audio import RipleyAudio
+                try:
+                    audio_backend = RipleyAudio.from_environment()
+                except ValueError:
+                    print("[Audio disabled: configure RIPLEY_AUDIO_INPUT and RIPLEY_AUDIO_OUTPUT.]", flush=True)
             if args.no_display:
-                asyncio.run(run_application(args.url, key, TerminalOnly(), args.socket))
+                asyncio.run(run_application(args.url, key, TerminalOnly(), args.socket, audio_backend))
             else:
                 from tft import TFTDisplay
 
                 with TFTDisplay() as display:
-                    asyncio.run(run_application(args.url, key, FaceScreen(display, fps=args.fps), args.socket))
+                    asyncio.run(run_application(args.url, key, FaceScreen(display, fps=args.fps), args.socket, audio_backend))
     except (OSError, TimeoutError, WebSocketException, RuntimeError, ValueError) as exc:
         print(f"Ripley device failed: {exc}", flush=True)
         raise SystemExit(1)

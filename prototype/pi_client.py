@@ -17,6 +17,9 @@ STATUSES = {
     "Ready": "neutral",
     "Reset": "neutral",
     "Thinking": "thinking",
+    "Listening": "neutral",
+    "Speaking": "replying",
+    "Confirming": "thinking",
     "Replying": "replying",
     "Offline": "error",
     "Error": "error",
@@ -78,7 +81,7 @@ class FaceScreen:
         if status != "Ready" or self._status != "Reset":
             self.face.cancel_effect()
         # Give even a very fast streamed reply time to be visible.
-        if status == "Ready" and self._status == "Replying":
+        if status == "Ready" and self._status in ("Replying", "Speaking"):
             self._neutral_at = self.clock() + 0.6
         else:
             self._neutral_at = None
@@ -97,6 +100,10 @@ class FaceScreen:
         if self._notification_count and self._status in ("Ready", "Reset") and now >= self._reset_until:
             from PIL import ImageDraw
             ImageDraw.Draw(frame).ellipse((112, 8, 120, 16), fill=(255, 183, 65))
+        if self._status in ("Listening", "Confirming"):
+            from PIL import ImageDraw
+            color = (84, 230, 186) if self._status == "Listening" else (255, 183, 65)
+            ImageDraw.Draw(frame).ellipse((8, 8, 16, 16), fill=color)
         return frame
 
     async def finish_exit(self):
@@ -424,6 +431,13 @@ async def receive_turn(socket, screen, *, emit=None, local_output=True):
                 print_task_event(event)
             elif kind in ("reminder.list", "reminder.inbox") and local_output:
                 print_reminders(event)
+            elif kind == "device.audio" and local_output:
+                print(f"[Audio: {event.get('state', 'unknown')}]")
+                if event.get("error"):
+                    print(f"[Audio error] {event['error']}")
+                if event.get("draft"):
+                    print(f"Transcript: {event['draft']}")
+                    print("Use /voice-confirm to submit or /voice-cancel to discard.")
             elif kind == "device.status" and local_output:
                 print(f"[Device: {'online' if event.get('connected') else 'offline'}; "
                       f"{'busy' if event.get('busy') else 'idle'}]")
@@ -476,8 +490,10 @@ async def read_prompt():
 class GatewayConnection:
     """Own transport lifetime independently of console input and animation."""
 
-    def __init__(self, url, key, screen, *, retry_initial=1, retry_max=30, background=False):
+    def __init__(self, url, key, screen, *, retry_initial=1, retry_max=30, background=False, audio=False):
         self.background = background
+        self.audio_requested = audio
+        self.audio_supported = False
         self.reminders_supported = False
         self.url = url
         self.key = key
@@ -491,6 +507,7 @@ class GatewayConnection:
         if self.socket is socket:
             self.socket = None
             self.reminders_supported = False
+            self.audio_supported = False
             self.screen.set_status("Offline")
 
     async def maintain(self):
@@ -504,6 +521,8 @@ class GatewayConnection:
                     self.url,
                     additional_headers={
                         "Authorization": f"Bearer {self.key}",
+                        **({"X-Ripley-Audio": "wav-v1", "X-Ripley-Audio-Mode": "continuous-v1"}
+                           if self.audio_requested else {}),
                         "X-Ripley-Client": "pi-service" if self.background else "standalone",
                         "X-Ripley-Display": ("enabled" if isinstance(self.screen, FaceScreen) else
                                              "disabled" if isinstance(self.screen, TerminalOnly) else "unknown"),
@@ -519,6 +538,19 @@ class GatewayConnection:
                     if (not isinstance(initial, dict) or initial.get("type") != "state"
                             or initial.get("state") != "idle"):
                         raise ValueError("Unexpected handshake from Ripley gateway")
+                    if self.audio_requested:
+                        try:
+                            capabilities = json.loads(await asyncio.wait_for(socket.recv(), timeout=3))
+                            if not isinstance(capabilities, dict) or capabilities.get("type") != "audio.capabilities":
+                                raise ValueError("Unexpected audio handshake")
+                            self.audio_supported = (capabilities.get("enabled") is True
+                                                    and capabilities.get("continuous") is True)
+                        except (TimeoutError, ValueError):
+                            # Older gateways do not advertise audio. Preserve text service
+                            # by reconnecting without audio negotiation until restart.
+                            self.audio_requested = False
+                            self.audio_supported = False
+                            raise ValueError("Audio negotiation unavailable; reconnecting in text mode")
                     self.socket = socket
                     self.reminders_supported = initial.get("reminders") == "inbox-v1"
                     self.screen.set_status("Ready")

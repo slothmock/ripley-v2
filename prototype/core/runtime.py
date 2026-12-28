@@ -101,25 +101,30 @@ class SystemSampler:
 
 class RuntimeState:
     def __init__(self, path, *, brain, research_configured, now=lambda: datetime.now().astimezone(),
-                 monotonic=time.monotonic):
+                 monotonic=time.monotonic, speech_configured=False):
         self.path, self.now, self.monotonic = path, now, monotonic
         self.started = monotonic()
         self.model = getattr(brain, "model", None)
         self.research_configured = research_configured
         self.sessions = {}
+        self.speech_configured = speech_configured
+        self.audio_sessions = set()
         self.workers = {"reminders": "starting", "automation": "starting"}
         self.tools = frozenset()
         self.measurements = None
         self.sample_at = None
 
-    def connect(self, session, role, display):
-        role = role if role in ("pi-service", "standalone") else "unidentified"
+    def connect(self, session, role, display, *, audio=False):
+        role = role if role in ("pi-service", "standalone", "voice-console") else "unidentified"
         # This is a self-reported device hint, not hardware verification.
         display = display if display in ("enabled", "disabled") else "unknown"
         self.sessions[session] = (role, display, self.monotonic())
+        if audio:
+            self.audio_sessions.add(session)
 
     def disconnect(self, session):
         self.sessions.pop(session, None)
+        self.audio_sessions.discard(session)
 
     def set_metrics(self, data):
         self.measurements = data
@@ -165,6 +170,8 @@ class RuntimeState:
             "authenticated_sessions": len(self.sessions),
             "pi_sessions_reported": sum(role == "pi-service" for role, _, _ in self.sessions.values()),
             "research_configured": self.research_configured,
+            "speech_configured": self.speech_configured,
+            "audio_clients_reported": len(self.audio_sessions),
             "scheduler": dict(self.workers),
             "counts": counts,
         }
@@ -196,7 +203,9 @@ class RuntimeState:
             )
             lines.extend(f"- {label}" for tool, label in features if tool in self.tools)
             lines.append("- Public research: " + ("configured; provider availability unverified" if self.research_configured else "not configured"))
-            lines.append("- No integrated microphone, speaker, camera or unrestricted shell capability.")
+            lines.append("- Speech: " + ("configured for opt-in audio clients; model and physical hardware readiness unverified"
+                                           if self.speech_configured else "not configured"))
+            lines.append("- No camera or unrestricted shell capability.")
             return "\n".join(lines)
         if section == "metrics":
             metrics, age = self.metrics()
@@ -226,6 +235,8 @@ class RuntimeState:
             for _, display, connected in roles:
                 lines.append(f"Pi session connected for {int(self.monotonic() - connected)}s; display reported {display}.")
             lines.append("Pi session duration is not Pi boot uptime or a physical display check.")
+            lines.append(f"Audio-capable clients reported: {len(self.audio_sessions)}; "
+                         "this does not verify microphone, speaker or active listening.")
             if counts is not None:
                 lines.append(f"Unread notifications: {counts['unread']}; scheduled tool runs in progress: {counts['running']}.")
             else:

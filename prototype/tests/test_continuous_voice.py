@@ -17,7 +17,8 @@ from core.voice_activity import CaptureResult
 
 os.environ.setdefault("RIPLEY_DEVICE_KEY", "unit-test-only")
 import gateway
-import voice_client
+from audio.controller import AudioController
+from audio.desktop import DesktopAudio
 
 
 class Brain:
@@ -142,6 +143,9 @@ class ContinuousGatewayTests(unittest.TestCase):
 
 
 class ClientLoopTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.controller = AudioController(DesktopAudio(), guard=0)
+
     async def test_turns_are_sequential_until_timeout(self):
         events = []
         clip = CaptureResult("speech", b"wav")
@@ -156,10 +160,10 @@ class ClientLoopTests(unittest.IsolatedAsyncioTestCase):
             events.append("reply")
             await asyncio.sleep(0)
             events.append("playback_done")
-        with patch.object(voice_client, "listen_once", listen), \
-             patch.object(voice_client, "transcribe", transcribe), \
-             patch.object(voice_client, "reply", reply):
-            await voice_client.continuous_conversation(object())
+        with patch.object(self.controller, "listen_once", listen), \
+             patch.object(self.controller, "transcribe", transcribe), \
+             patch.object(self.controller, "reply", reply):
+            await self.controller.continuous(object())
         self.assertEqual(events, ["listen", "transcribe", "reply", "playback_done",
                                   "listen", "transcribe", "reply", "playback_done", "listen"])
 
@@ -187,17 +191,17 @@ class ClientLoopTests(unittest.IsolatedAsyncioTestCase):
                                                 SimpleNamespace(is_speech=lambda *args: False))}
         with patch.dict(sys.modules, modules):
             with self.assertRaises(ConnectionError):
-                await voice_client.listen_once(Socket())
+                await self.controller.listen_once(Socket())
         self.assertTrue(closed.is_set())
 
     async def test_stop_phrase_discards_without_reply(self):
         ws = AsyncMock()
         reply = AsyncMock()
-        with patch.object(voice_client, "listen_once", AsyncMock(return_value=CaptureResult("speech", b"wav"))), \
-             patch.object(voice_client, "transcribe", AsyncMock(return_value=("Ripley, stop listening.", False))), \
-             patch.object(voice_client, "receive_turn", AsyncMock(return_value=(None, None, True))), \
-             patch.object(voice_client, "reply", reply):
-            await voice_client.continuous_conversation(ws)
+        with patch.object(self.controller, "listen_once", AsyncMock(return_value=CaptureResult("speech", b"wav"))), \
+             patch.object(self.controller, "transcribe", AsyncMock(return_value=("Ripley, stop listening.", False))), \
+             patch.object(self.controller, "receive", AsyncMock(return_value=(None, None, True))), \
+             patch.object(self.controller, "reply", reply):
+            await self.controller.continuous(ws)
         reply.assert_not_awaited()
         ws.send.assert_awaited_once()
 
@@ -205,10 +209,10 @@ class ClientLoopTests(unittest.IsolatedAsyncioTestCase):
         ws = AsyncMock()
         reply = AsyncMock()
         captures = [CaptureResult("speech", b"wav"), CaptureResult("timeout")]
-        with patch.object(voice_client, "listen_once", AsyncMock(side_effect=captures)), \
-             patch.object(voice_client, "transcribe", AsyncMock(return_value=("Research cats", True))), \
-             patch.object(voice_client, "confirm", AsyncMock(return_value="Research kittens")) as confirm, \
-             patch.object(voice_client, "reply", reply):
-            await voice_client.continuous_conversation(ws)
+        confirm = AsyncMock(return_value="Research kittens")
+        with patch.object(self.controller, "listen_once", AsyncMock(side_effect=captures)), \
+             patch.object(self.controller, "transcribe", AsyncMock(return_value=("Research cats", True))), \
+             patch.object(self.controller, "reply", reply):
+            await self.controller.continuous(ws, confirm)
         confirm.assert_awaited_once_with("Research cats")
         reply.assert_awaited_once_with(ws, "Research kittens")

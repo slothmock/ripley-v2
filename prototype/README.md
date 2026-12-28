@@ -952,3 +952,81 @@ playback, latency and ESP32/Pi integration need local validation.
 Next: sentence-level speech streaming, variable-length push-to-talk,
 device-service integration, expression events, wake word,
 and eventually interruption/echo handling.
+
+### RipleyAudio integration with the Pi device service
+
+The desktop voice client and Pi now use `audio/controller.py` for WAV
+transport, half-duplex turn sequencing, speech detection and playback.
+`audio/desktop.py` uses the workstation's default PortAudio devices;
+`audio/ripley_audio.py` requires explicitly selected USB capture and playback
+endpoints. The Pi backend converts Piper's mono PCM output to 48 kHz locally,
+in small blocks; it does not need a second model or an audio network service.
+The ESP32-S3 remains a USB Audio Class endpoint, not a network client.
+
+**Opt-in only:** the existing Pi service works unchanged when audio is
+disabled. Install the optional dependencies after flashing/connecting the
+RipleyAudio module (see audio_firmware/README.md for hardware bring-up).
+From the Pi's prototype directory:
+
+```bash
+sudo apt update
+sudo apt install libportaudio2
+.venv/bin/python -m pip install -r requirements-audio-pi.txt
+.venv/bin/python -m sounddevice
+```
+
+Choose the exact input and output device names from the enumeration (or an
+explicit numeric device index, recheck after reboot). Do not use another
+microphone or speaker as a silent fallback. Append the following to the
+existing private `~/.config/ripley/device.env`, replacing the example
+names with actual device names. Preserve the existing gateway URL/key.
+
+```ini
+RIPLEY_AUDIO_ENABLED=1
+RIPLEY_AUDIO_INPUT="actual USB input device name"
+RIPLEY_AUDIO_OUTPUT="actual USB output device name"
+```
+
+Pull the same updated branch and restart the mainframe gateway with its existing voice configuration. Then restart the Pi service:
+
+```bash
+systemctl --user restart ripley-device.service
+.venv/bin/python console_client.py
+```
+
+Local console commands:
+
+- `/listen`: starts an explicitly requested continuous conversation session.
+  Nothing is recorded on boot, after reconnect, or before this command.
+- `/stop-listening`: cancels capture, processing or playback. An interrupted
+  gateway session is closed and reconnected rather than replayed.
+- `/voice-status`: shows audio state and any pending transcript, privately
+  through the existing local IPC socket.
+- `/voice-confirm` or `/voice-confirm corrected text`: explicitly submits
+  a pending actionable transcript as ordinary chat with spoken output.
+- `/voice-cancel`: discards a pending transcript without executing it.
+  Pending drafts expire after 60 seconds, are bound to the current connection,
+  and do not resume automatically. After confirmation or cancellation,
+  use /listen to start another session.
+
+All normal text commands remain available between voice sessions. The device
+holds one exclusive gateway turn lock for a listening session, so notification
+polls and other gateway commands wait or return busy while it is active.
+Cached notifications and audio stop/status commands remain available.
+The Pi face shows a mint dot at the upper left while listening, thinking
+during transcription/inference/synthesis, and its existing replying expression
+during actual playback (not just streamed text). No per-phoneme lip sync yet.
+The controller closes capture before playback and applies the existing cooldown.
+The Pi may stop a voice session when the gateway disconnects, or when a USB
+device is missing. It does not replay audio or fall back to an unselected mic.
+Use /voice-status and journalctl for diagnostics. If an older gateway lacks
+audio negotiation, the Pi reconnects in text-only mode until service restart.
+
+Automated tests use fake audio hardware and loopback gateway sessions,
+including negotiated audio support, explicit activation, confirmation,
+cancellation, reconnect, playback state and 48 kHz resampling. Actual
+Pi Zero 2 W USB enumeration, PortAudio device support, sample-rate
+compatibility and latency are not yet hardware-tested. Wake word activation
+and sentence-level output streaming remain future work. Runtime reporting now
+reports speech configuration and opt-in audio-client counts without claiming
+that physical hardware is present or listening.
