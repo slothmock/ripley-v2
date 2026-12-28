@@ -1,0 +1,3 @@
+-r requirements-mainframe.txt
+Pillow
+websockets>=15,<17

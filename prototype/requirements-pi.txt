@@ -1,0 +1,4 @@
+websockets>=15,<17
+adafruit-blinka
+adafruit-circuitpython-rgb-display
+Pillow
