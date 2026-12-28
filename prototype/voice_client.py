@@ -44,9 +44,23 @@ async def run(url, key):
         if capabilities.get("type") != "audio.capabilities" or not capabilities.get("enabled"):
             raise ValueError("Gateway audio is disabled. Configure RIPLEY_PIPER_VOICE.")
         while True:
-            choice = (await asyncio.to_thread(input, "\nEnter to record, /listen continuous, /text to type, /quit: ")).strip()
+            choice = (await asyncio.to_thread(input, "\nEnter to record, /listen continuous, /wake name activation, /text to type, /quit: ")).strip()
             if choice == "/quit":
                 return
+            if choice == "/wake":
+                if capabilities.get("continuous") is not True:
+                    print("Wake mode requires the updated gateway.")
+                    continue
+                print("Wake mode armed locally. Say 'Ripley' alone, pause, then speak when Listening appears. Ctrl+C exits.")
+                try:
+                    await controller.wake_loop(ws, confirm, notice=print,
+                                               transcript_notice=lambda text: print(f"You: {text}"))
+                except ValueError as exc:
+                    # Missing model/config can be fixed without activating the microphone.
+                    print(f"[Wake mode stopped: {exc}]")
+                    # A protocol failure could leave unread frames; close rather than reuse.
+                    return
+                continue
             if choice == "/listen":
                 if capabilities.get("continuous") is not True:
                     print("Continuous mode requires the updated gateway.")

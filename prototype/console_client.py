@@ -88,6 +88,7 @@ async def console(path, single=None):
                     print_help()
                     print("/status               Device connection and busy status")
                     print("/listen               Start RipleyAudio continuous conversation")
+                    print("/wake                 Arm local Ripley name detection")
                     print("/stop-listening       Stop listening or playback")
                     print("/voice-status         Check audio state and pending transcript")
                     print("/voice-confirm [text] Confirm or edit a pending transcript")

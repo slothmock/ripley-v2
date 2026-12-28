@@ -1,5 +1,6 @@
 """PortAudio backend shared by the desktop and USB-audio endpoint."""
 from array import array
+import os
 import sys
 
 from core.audio import make_wav, validate_wav, MAX_SECONDS
@@ -38,6 +39,7 @@ class DesktopAudio:
         self.input_device = input_device
         self.output_device = output_device
         self.output_rate = output_rate
+        self._wake_detector = None
 
     def device(self, sd, *, input):
         return self.input_device if input else self.output_device
@@ -63,6 +65,20 @@ class DesktopAudio:
         with self.input_stream(sd) as stream:
             return capture_utterance(lambda n: self.read(stream, n), vad.is_speech,
                                      stop, rate=RATE, on_speech=on_speech)
+
+    def wait_for_wake(self, stop):
+        import sounddevice as sd
+        from core.wake_word import LocalWakeDetector
+        if self._wake_detector is None:
+            path = os.getenv("RIPLEY_WAKE_MODEL", "").strip()
+            if not path:
+                raise ValueError("Set RIPLEY_WAKE_MODEL to a local Vosk model directory.")
+            threshold = float(os.getenv("RIPLEY_WAKE_CONFIDENCE", "0.85"))
+            self._wake_detector = LocalWakeDetector(path, threshold)
+        if stop.is_set():
+            return False
+        with self.input_stream(sd) as stream:
+            return self._wake_detector.wait(lambda n: self.read(stream, n), stop)
 
     def record(self, seconds, stop):
         import sounddevice as sd

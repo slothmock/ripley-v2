@@ -43,6 +43,10 @@ class FaceScreen:
         self._notification_glance_until = None
         self._notification_looking_at_dot = False
         self._reset_until = 0
+        self._wake_armed = False
+
+    def set_wake_armed(self, armed):
+        self._wake_armed = bool(armed)
 
     def set_notifications(self, count):
         self._notification_count = count
@@ -101,9 +105,9 @@ class FaceScreen:
         if self._notification_count and self._status in ("Ready", "Reset") and now >= self._reset_until:
             from PIL import ImageDraw
             ImageDraw.Draw(frame).ellipse((112, 8, 120, 16), fill=(255, 183, 65))
-        if self._status in ("Listening", "Confirming"):
+        if self._wake_armed or self._status in ("Listening", "Confirming"):
             from PIL import ImageDraw
-            color = (84, 230, 186) if self._status == "Listening" else (255, 183, 65)
+            color = (154, 175, 255) if self._wake_armed else (84, 230, 186) if self._status == "Listening" else (255, 183, 65)
             ImageDraw.Draw(frame).ellipse((8, 8, 16, 16), fill=color)
         return frame
 

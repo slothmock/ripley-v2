@@ -211,6 +211,28 @@ class AudioController:
             await asyncio.sleep(self.guard)
         self.status("Ready")
 
+    async def wait_for_wake(self, ws):
+        self.status("Wake")
+        try:
+            return await hardware_call(ws, self.backend.wait_for_wake)
+        finally:
+            self.status("Ready")
+
+    async def wake_loop(self, ws, confirm=None, *, conversation=None,
+                        notice=lambda message: None, transcript_notice=lambda text: None):
+        """Re-arm only after an explicitly initiated wake session's active turn."""
+        while await self.wait_for_wake(ws):
+            # No passive audio or word transcript is sent to the gateway.
+            notice("Wake word detected. Wait for Listening, then speak.")
+            if conversation is not None:
+                draft = await conversation()
+            else:
+                draft = await self.continuous(ws, confirm, notice=notice,
+                                              transcript_notice=transcript_notice)
+            if draft:
+                return draft
+        return None
+
     async def continuous(self, ws, confirm=None, *, notice=lambda message: None, transcript_notice=lambda text: None):
         """If confirm is absent, discard server draft and return it for local review."""
         while True:

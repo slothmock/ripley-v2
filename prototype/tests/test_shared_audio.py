@@ -24,6 +24,9 @@ class FakeBackend:
         self.played = []
         self.block = False
         self.closed = threading.Event()
+        self.wake_count = 0
+        self.wake_trigger = threading.Event()
+        self.wake_closed = threading.Event()
 
     def capture(self, stop, on_speech):
         self.captures += 1
@@ -37,6 +40,18 @@ class FakeBackend:
             return CaptureResult("timeout")
         finally:
             self.closed.set()
+
+    def wait_for_wake(self, stop):
+        self.wake_count += 1
+        self.wake_closed.clear()
+        try:
+            while not stop.is_set():
+                if self.wake_trigger.wait(0.01):
+                    self.wake_trigger.clear()
+                    return not stop.is_set()
+            return False
+        finally:
+            self.wake_closed.set()
 
     def playback(self, wav, stop):
         self.played.append(wav)
@@ -135,6 +150,42 @@ class PiAudioServiceTests(unittest.IsolatedAsyncioTestCase):
         emit.error = error
         await self.device.voice_command(command, emit)
         return events
+
+    async def test_passive_wake_keeps_gateway_available_and_rearms(self):
+        await self.command("/wake")
+        await wait_until(lambda: self.backend.wake_count == 1)
+        self.assertFalse(self.device.user_busy)
+        self.assertEqual(self.device.voice_state, "armed")
+        self.assertFalse(self.messages)
+        await self.device.refresh_notifications()
+        self.assertEqual(self.messages, ["reminder.inbox"])
+        self.backend.wake_trigger.set()
+        await wait_until(lambda: self.backend.wake_count == 2)
+        self.assertEqual(self.messages, ["reminder.inbox", "audio.transcribe", "audio.continue"])
+        self.assertFalse(self.device.user_busy)
+        await self.command("/stop-listening")
+        self.assertTrue(self.backend.wake_closed.is_set())
+        self.assertEqual(self.connections, 1)
+        self.assertEqual(self.backend.wake_count, 2)
+
+    async def test_wake_draft_pauses_arming_and_never_executes(self):
+        self.confirm = True
+        await self.command("/wake")
+        await wait_until(lambda: self.backend.wake_count == 1)
+        self.backend.wake_trigger.set()
+        await wait_until(lambda: self.device.voice_task is None)
+        self.assertEqual(self.messages, ["audio.transcribe", "audio.discard"])
+        self.assertEqual(self.device.current_draft()[1], "Research cats")
+        self.assertEqual(self.backend.wake_count, 1)
+
+    async def test_passive_disconnect_closes_mic_and_does_not_rearm(self):
+        await self.command("/wake")
+        await wait_until(lambda: self.backend.wake_count == 1)
+        await self.connection.socket.close()
+        await wait_until(lambda: self.device.voice_task is None and self.connections >= 2)
+        self.assertTrue(self.backend.wake_closed.is_set())
+        self.assertEqual(self.backend.wake_count, 1)
+        self.assertFalse(self.messages)
 
     async def test_opt_in_session_and_screen_playback(self):
         self.assertEqual(self.backend.captures, 0)

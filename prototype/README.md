@@ -949,7 +949,7 @@ Run the normal Python unittest suite with requirements-test.txt installed.
 Audio protocol tests use injected fake speech models and do not require
 speakers, model downloads or a microphone. Real model installation, recording,
 playback, latency and ESP32/Pi integration need local validation.
-Next: variable-length push-to-talk, wake word activation, measured speech
+Next: variable-length push-to-talk, measured speech
 latency tuning, and eventually interruption/echo handling.
 
 ### RipleyAudio integration with the Pi device service
@@ -1088,3 +1088,82 @@ is deliberately held open, segment playback overlaps receiving additional
 text, ordering is correct, and abort/cancellation, history and legacy
 protocol behavior are preserved. Actual Piper speed, USB playback gaps
 and time-to-first-audio on the mainframe and Pi remain to be measured.
+
+### Local name activation: Ripley
+
+Wake mode is explicitly armed with **/wake** in either voice_client.py or the
+Pi service console. It is separate from /listen. The optional detector uses
+the Vosk small English model with a constrained grammar (ripley + unknown),
+not a custom-trained keyword-spotting model. It works offline, requires no
+API key, and uses the same physical input endpoint as the audio backend.
+A complete standalone finalized "Ripley" with a single recognized word and
+confidence >= 0.85 activates; no partial recognition is used. The detector
+resamples 48 kHz mono PCM to 16 kHz, processes short blocks, and returns only
+a boolean. No passive microphone audio or recognized text is sent to the
+mainframe, logged, saved or inserted into conversation history. Anyone or
+media nearby may activate it; confidence is a recognition heuristic, not
+speaker identification.
+
+The microphone closes after recognizing the name; wait for the Listening
+indicator before giving the request. The activation itself is discarded;
+a combined "Ripley, what's the time?" is not supported in this milestone.
+Normal conversation (including sentence-level speech streaming) runs until
+the inactivity timeout or "stop listening" and then returns to passive wake
+mode. The mic remains closed during inference, playback, and confirmation.
+A pending actionable transcript on the Pi pauses the wake session and must
+be reviewed through /voice-status, /voice-confirm or /voice-cancel before
+manually arming again. Desktop confirmation stays interactive.
+
+No auto-arming at boot or after disconnect. The Pi shows a blue upper-left
+dot during passive detection (mint when actively capturing). Passive mode
+does not reserve the gateway reader: notifications and typed console turns
+continue. A wake trigger during a typed turn is ignored. /stop-listening
+disarms the Pi (no reconnect is needed if passively armed); Ctrl+C exits the
+desktop client. The Pi will not open a second microphone if /listen or
+/voice-confirm is requested while armed. No wake detection during playback;
+barge-in remains future work.
+
+#### Install on Windows (prototype directory, existing venv)
+
+```powershell
+python -m pip install -r requirements-wake.txt
+New-Item -ItemType Directory -Force data | Out-Null
+Invoke-WebRequest https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip -OutFile data/vosk-model.zip
+Expand-Archive data/vosk-model.zip -DestinationPath data
+$env:RIPLEY_WAKE_MODEL = (Resolve-Path data/vosk-model-small-en-us-0.15).Path
+python -m core.wake_word
+python voice_client.py
+```
+
+The preflight loads the extracted model, verifies its vocabulary includes
+"ripley", and constructs the recognizer without opening a microphone. It
+fails closed if the model lacks the word or cannot load; do not substitute a
+different activation phrase. The recommended model is a small English
+candidate, not an acoustically validated Ripley model. No automatic downloads
+occur in the device process. Model files go under ignored data/; do not
+commit the downloaded archive/model to Git. Set RIPLEY_WAKE_CONFIDENCE
+(optionally, e.g. 0.90) before starting the client to tune the recognition
+threshold. Choose /wake at the menu.
+
+#### Pi (after USB audio is working)
+
+Use a compatible Raspberry Pi OS image (64-bit recommended; Vosk has an
+ARM64 wheel). From the prototype directory:
+
+```bash
+.venv/bin/python -m pip install -r requirements-wake.txt
+mkdir -p data
+wget -O data/vosk-model.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+unzip data/vosk-model.zip -d data
+export RIPLEY_WAKE_MODEL="$(realpath data/vosk-model-small-en-us-0.15)"
+.venv/bin/python -m core.wake_word
+```
+
+Add the resolved absolute RIPLEY_WAKE_MODEL path to the existing private
+device.env (keep the existing device key and RipleyAudio settings).
+Restart the user service, open console_client.py, and issue /wake.
+The dependency is optional and not needed for ordinary conversation.
+CPU/RAM load and recognition accuracy on a Pi Zero 2 W have not been
+benchmarked. Run the preflight and test a quiet room and background speech
+before relying on wake detection. If resource usage or accuracy is poor,
+use /listen while evaluating a dedicated trained keyword model.

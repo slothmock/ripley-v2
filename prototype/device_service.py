@@ -66,12 +66,26 @@ class DeviceServer:
         if self.audio_backend is not None:
             self.voice_state = "idle"
 
-    async def voice_session(self, socket, prompt=None):
-        """Own the gateway reader and hardware for a bounded explicit audio session."""
+    async def voice_session(self, socket, prompt=None, *, wake=False):
+        """Passive wake detection never reserves the gateway reader."""
         screen = SessionScreen(self.connection, socket)
+        owns_turn = False
+        passive = False
+        set_armed = getattr(self.connection.screen, "set_wake_armed", lambda armed: None)
 
         def status(state):
-            self.voice_state = state.lower()
+            nonlocal passive
+            self.voice_state = "armed" if state == "Wake" else state.lower()
+            if state == "Wake":
+                passive = True
+                set_armed(True)
+                # Do not overwrite a concurrently running text command.
+                return
+            if passive:
+                passive = False
+                set_armed(False)
+                if not owns_turn:
+                    return
             screen.set_status(state)
 
         async def event(value):
@@ -79,48 +93,74 @@ class DeviceServer:
                 self.voice_error = "Gateway rejected a voice operation; check mainframe logs."
 
         controller = AudioController(self.audio_backend, status=status, emit=event)
-        try:
-            async with self.turn:
+
+        async def active_conversation():
+            nonlocal owns_turn
+            # A trigger while a typed turn is in flight is intentionally ignored.
+            if wake:
                 if socket is not self.connection.socket:
-                    return
-                if prompt is None:
-                    draft = await controller.continuous(socket)
-                    if draft and socket is self.connection.socket:
-                        self.voice_draft = (socket, draft, asyncio.get_running_loop().time() + 60)
-                else:
-                    await controller.reply(socket, prompt)
+                    raise ConnectionError("Wake session connection ended.")
+                if self.user_busy:
+                    return None
+                self.user_busy = True
+            try:
+                async with self.turn:
+                    if socket is not self.connection.socket:
+                        if wake:
+                            raise ConnectionError("Wake session connection ended.")
+                        return None
+                    owns_turn = True
+                    if prompt is not None:
+                        await controller.reply(socket, prompt)
+                        return None
+                    return await controller.continuous(socket)
+            except BaseException:
+                # A cancelled or failed turn may have unread gateway events.
+                if owns_turn:
+                    self.connection.offline(socket)
+                    with suppress(OSError, WebSocketException):
+                        await socket.close()
+                raise
+            finally:
+                owns_turn = False
+                if wake:
+                    self.user_busy = False
+
+        try:
+            if wake:
+                draft = await controller.wake_loop(socket, conversation=active_conversation)
+            else:
+                draft = await active_conversation()
+            if draft and socket is self.connection.socket:
+                self.voice_draft = (socket, draft, asyncio.get_running_loop().time() + 60)
         except asyncio.CancelledError:
-            # An interrupted receive may leave unread events. Close the
-            # connection rather than giving a dirty stream to another reader.
-            self.connection.offline(socket)
-            with suppress(OSError, WebSocketException):
-                await socket.close()
             raise
         except Exception:
-            self.connection.offline(socket)
-            with suppress(OSError, WebSocketException):
-                await socket.close()
             self.voice_state = "error"
-            self.voice_error = "Audio interrupted. Check USB device selection and gateway connection."
-            # Do not log transcript, raw audio, response or device identifiers.
+            self.voice_error = ("Wake session interrupted. Check the local Vosk model, USB audio and gateway."
+                                if wake else "Audio interrupted. Check USB device selection and gateway connection.")
             print("[Audio session ended with an error; not replayed.]", flush=True)
         finally:
+            if wake:
+                set_armed(False)
             if self.voice_state != "error":
                 self.voice_state = "idle"
-            # Do not override a newly connected screen.
-            screen.set_status("Ready")
+            if not wake or not self.user_busy:
+                screen.set_status("Ready")
 
-    def start_voice(self, socket, prompt=None):
-        self.user_busy = True
+    def start_voice(self, socket, prompt=None, *, wake=False):
+        if not wake:
+            self.user_busy = True
         self.voice_state = "starting"
         self.voice_error = None
-        task = asyncio.create_task(self.voice_session(socket, prompt))
+        task = asyncio.create_task(self.voice_session(socket, prompt, wake=wake))
         self.voice_task = task
 
         def finished(completed):
             if self.voice_task is completed:
                 self.voice_task = None
-                self.user_busy = False
+                if not wake:
+                    self.user_busy = False
                 if self.voice_state == "starting":
                     self.voice_state = "idle"
             if not completed.cancelled():
@@ -143,15 +183,15 @@ class DeviceServer:
         elif name == "/voice-cancel":
             self.voice_draft = None
             await emit({"type": "device.audio", "state": self.voice_state})
-        elif name in ("/listen", "/voice-confirm"):
+        elif name in ("/listen", "/wake", "/voice-confirm"):
             if self.closing:
                 await emit.error("Device service is shutting down.")
                 return
             if self.audio_backend is None:
                 await emit.error("RipleyAudio is disabled.")
                 return
-            if self.user_busy:
-                await emit.error("Ripley is busy. Stop listening or wait for the current turn.")
+            if self.user_busy or (self.voice_task is not None and not self.voice_task.done()):
+                await emit.error("Ripley is busy or armed. Stop listening or wait for the current turn.")
                 return
             socket = self.connection.socket
             if socket is None or not self.connection.audio_supported:
@@ -169,7 +209,7 @@ class DeviceServer:
                 if draft is not None:
                     await emit.error("Review the pending draft with /voice-status or /voice-cancel.")
                     return
-                self.start_voice(socket)
+                self.start_voice(socket, wake=name == "/wake")
             await emit({"type": "device.audio", "state": self.voice_state})
         await emit({"type": "state", "state": "idle"})
 
@@ -221,7 +261,7 @@ class DeviceServer:
                 if not isinstance(command, str) or not command.strip() or len(command) > 2000:
                     raise ValueError("Command must contain 1–2000 characters")
                 command = command.strip()
-                if command.partition(" ")[0].lower() in ("/listen", "/stop-listening", "/voice-status",
+                if command.partition(" ")[0].lower() in ("/listen", "/wake", "/stop-listening", "/voice-status",
                                                           "/voice-confirm", "/voice-cancel"):
                     await self.voice_command(command, emit)
                     return
