@@ -808,3 +808,98 @@ From this directory on the mainframe, install the test dependencies and run:
 Tests exercise conversation state, mocked gateway protocol, hardware-free face animation,
 and live local WebSocket disconnect/reconnect and interrupted-turn behaviour. Live Ollama,
 network and TFT tests must be performed on the actual hardware.
+
+## Voice pipeline (desktop test milestone)
+
+Voice is opt-in and runs on the mainframe. Existing console/Pi clients,
+device authentication, conversation history and permission rules are unchanged.
+No physical hardware is required to test it. The first milestone is half-duplex,
+fixed-duration recording, **not** hands-free or live microphone streaming.
+A recording produces a draft transcript; the operator confirms or edits the
+text before it goes through the same chat/intent/permission pipeline.
+Audio is not written to disk; confirmed chat text is saved under the existing
+history policy. Audio transport uses the same authenticated WebSocket; use
+localhost, a trusted LAN or TLS, not an internet-exposed plain WS endpoint.
+
+### Windows setup (from prototype/)
+
+Use the same Python virtual environment that runs the gateway. Python 3.11/3.12
+is recommended. Start with CPU Whisper base.en (four threads, INT8) to reserve
+GPU memory for Ollama. Piper uses a local ONNX voice.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-audio-mainframe.txt -r requirements-audio-client.txt
+New-Item -ItemType Directory -Force data\voices | Out-Null
+Push-Location data\voices
+.\..\..\.venv\Scripts\python.exe -m piper.download_voices en_GB-alba-medium
+Pop-Location
+$env:RIPLEY_PIPER_VOICE = (Resolve-Path data\voices\en_GB-alba-medium.onnx).Path
+$env:RIPLEY_WHISPER_MODEL = "base.en"
+# Keep your existing RIPLEY_DEVICE_KEY set; do not generate a replacement.
+.\.venv\Scripts\python.exe -m uvicorn gateway:app --host 127.0.0.1 --port 8000
+```
+
+If the installed Piper release has renamed its module, the download command
+is `python -m piper_tts.download_voices en_GB-alba-medium` instead (use the
+same virtual environment and voices directory). Keep the ONNX and matching
+ONNX JSON files together. Choose an alternative available English voice if
+desired and review its model license. Whisper downloads model weights on
+first use unless already cached or configured to use a local model directory.
+After model installation, speech inference is local; existing optional
+research tools still use their configured external provider when requested.
+
+In a second PowerShell window, set the **same** device key (or enter it at the
+prompt, which does not echo the key), then:
+
+```powershell
+.\.venv\Scripts\python.exe voice_client.py
+```
+
+Press Enter, choose a recording length (default 5 seconds, maximum 15),
+speak when prompted, inspect the transcript, then confirm or edit it.
+Use /cancel to discard it, /text to enter a typed prompt that receives a
+spoken reply, and /quit to exit. This client opens the microphone only during
+a user-initiated recording; it plays the reply before accepting more input.
+On disconnect it exits rather than replaying a possibly completed turn;
+restart it manually. Start playback at a low system volume. The virtual
+client assumes the default audio devices support the requested sample rates.
+Existing Pi/console clients can keep running independently. Speech
+dependencies are optional: leave RIPLEY_PIPER_VOICE unset to disable voice.
+
+### Hardware integration contract: WAV v1
+
+Connect to /ws with existing bearer authentication and additionally send
+`X-Ripley-Audio: wav-v1`. After the existing idle handshake the server sends
+`audio.capabilities` with boolean `enabled`. There is no change to handshake
+or events for old clients.
+
+1. Send `{"type":"audio.transcribe","data":"<base64 WAV>"}` (mono signed
+   16-bit PCM, 16 or 48 kHz, 1 sample to 15 seconds, at most ~1.45 MB raw;
+   malformed or oversized payloads are rejected). ESP32 USB audio uses
+   48 kHz. No byte-stream or simultaneous playback/capture yet.
+2. Receive state `transcribing`, then `audio.transcript` with a text field
+   (possibly empty), then idle. This does not invoke the model or any tools.
+3. Send explicitly confirmed text using `{"type":"chat","text":"...","audio":true}`.
+   Normal text deltas, proposal/tool events and text.done remain intact.
+   Existing report-only tool results remain report-only.
+4. After a successful text reply, receive state `synthesizing`, then
+   `audio.start` (format wav, bytes total), zero or more ordered
+   `audio.chunk` messages (data: base64, each independently encoded),
+   `audio.done`, and idle. Assemble the bounded WAV (max 8 MiB) before
+   playback; sample rate is in the WAV header. A device using fixed 48 kHz
+   output must resample accordingly. Speech errors use `audio.error` and
+   do not roll back a successfully completed text turn.
+
+No voice-derived approval is inferred. Keep explicit memory/task approvals
+in the authenticated console until a reviewed interface is added. Never
+replay an audio or chat request automatically after reconnect.
+
+### Validation and next steps
+
+Run the normal Python unittest suite with requirements-test.txt installed.
+Audio protocol tests use injected fake speech models and do not require
+speakers, model downloads or a microphone. Real model installation, recording,
+playback, latency and ESP32/Pi integration need local validation.
+Next: variable-length push-to-talk, VAD-based end-of-turn, sentence-level
+speech streaming, device-service integration, expression events, wake word,
+and eventually interruption/echo handling.

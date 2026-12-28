@@ -23,6 +23,7 @@ from core.tools import build_registry, ToolError
 from core.reminders import ReminderStore
 from core.automation import AutomationStore
 from core.runtime import RuntimeState, SystemSampler, SAMPLE_INTERVAL
+from core.audio import SpeechService, configured_speech, decode_input, send_audio
 
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_HISTORY = ROOT / "data" / "history.sqlite3"
 
 
-def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=None, search_provider=None, clock=None, metrics_sampler=None):
+def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=None, search_provider=None, clock=None, metrics_sampler=None, speech_backend=None):
     if not device_key:
         raise RuntimeError("Set RIPLEY_DEVICE_KEY before starting the gateway.")
 
@@ -38,6 +39,8 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
     async def lifespan(api):
         # One companion, one durable history and one shared serialization lock.
         # Fail at startup if we cannot open the history; never silently forget.
+        backend = speech_backend if speech_backend is not None else configured_speech()
+        api.state.speech = SpeechService(backend) if backend is not None else None
         history = SQLiteHistory(history_path)
         api.state.memory = SQLiteMemory(history_path)
         api.state.knowledge = SQLiteKnowledge(history_path)
@@ -150,6 +153,11 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                 "knowledge": "user_reviewed", "proposals": "explicit", "reminders": "inbox-v1",
             })
 
+            # Advertise speech only to clients that explicitly opt in.
+            voice_client = websocket.headers.get("x-ripley-audio") == "wav-v1"
+            if voice_client:
+                await websocket.send_json({"type": "audio.capabilities", "enabled": api.state.speech is not None})
+
             while True:
                 try:
                     message = await websocket.receive_json()
@@ -168,6 +176,26 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                     continue
 
                 kind = message.get("type")
+                if kind == "audio.transcribe":
+                    if not voice_client or api.state.speech is None:
+                        await websocket.send_json({"type": "audio.error", "message": "Voice mode is unavailable."})
+                        await websocket.send_json({"type": "state", "state": "idle"})
+                        continue
+                    try:
+                        wav = decode_input(message.get("data"))
+                        await websocket.send_json({"type": "state", "state": "transcribing"})
+                        transcript = await api.state.speech.transcribe(wav)
+                        # Transcription is a draft, not a command or a conversation turn.
+                        await websocket.send_json({"type": "audio.transcript", "text": transcript})
+                    except WebSocketDisconnect:
+                        raise
+                    except ValueError as exc:
+                        await websocket.send_json({"type": "audio.error", "message": str(exc)})
+                    except Exception:
+                        logger.warning("Speech recognition failed")
+                        await websocket.send_json({"type": "audio.error", "message": "Speech recognition failed."})
+                    await websocket.send_json({"type": "state", "state": "idle"})
+                    continue
                 # Only authenticated, explicit protocol commands enter this
                 # branch. Chat and streamed model output cannot write here.
                 if kind in ("memory.remember", "memory.list", "memory.forget",
@@ -367,6 +395,9 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                     })
                     continue
 
+                wants_audio = voice_client and message.get("audio") is True
+                reply_parts = []
+                reply_complete = False
                 await websocket.send_json({"type": "state", "state": "thinking"})
 
                 try:
@@ -387,6 +418,9 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                             # Same streaming protocol; no Pi/client changes.
                             await websocket.send_json({"type": "text.delta", "text": result.answer})
                             await websocket.send_json({"type": "text.done"})
+                            if wants_audio:
+                                reply_parts.append(result.answer)
+                            reply_complete = True
                         for event in result.events:
                             await websocket.send_json(event)
                     else:
@@ -415,6 +449,8 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
 
                         async with aclosing(conversation.reply(prompt, on_proposal=propose, on_task_proposal=propose_task)) as stream:
                             async for chunk in stream:
+                                if wants_audio:
+                                    reply_parts.append(chunk)
                                 await websocket.send_json({
                                     "type": "text.delta", "text": chunk,
                                 })
@@ -422,6 +458,7 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                         await websocket.send_json({"type": "text.done"})
                         for event in suggestions:
                             await websocket.send_json(event)
+                        reply_complete = True
 
                 except WebSocketDisconnect:
                     raise
@@ -441,6 +478,20 @@ def create_app(device_key: str, history_path: Path = DEFAULT_HISTORY, *, brain=N
                         "message": "Inference failed. Check the mainframe logs.",
                     })
 
+                if wants_audio and reply_complete:
+                    try:
+                        if api.state.speech is None:
+                            raise ValueError("Voice mode is unavailable.")
+                        await websocket.send_json({"type": "state", "state": "synthesizing"})
+                        wav = await api.state.speech.synthesize("".join(reply_parts))
+                        await send_audio(websocket, wav)
+                    except WebSocketDisconnect:
+                        raise
+                    except ValueError as exc:
+                        await websocket.send_json({"type": "audio.error", "message": str(exc)})
+                    except Exception:
+                        logger.warning("Speech synthesis failed")
+                        await websocket.send_json({"type": "audio.error", "message": "Speech synthesis failed."})
                 await websocket.send_json({"type": "state", "state": "idle"})
 
         except WebSocketDisconnect:
